@@ -156,3 +156,16 @@ def _group(names):
         kv_cache_group_id: int
 
     return Group(object(), names, 0)
+
+
+def test_hisparse_zeroer_only_sees_owned_bf16_indexer_pages(zeroer_factory):
+    cls, parent = zeroer_factory
+    # Three Indexer layers interleave pages. The first layer's dense alias
+    # reaches the last page of its own group and includes other layers.
+    dense = torch.arange(10, dtype=torch.float32).view(10, 1, 1, 1).bfloat16()
+    layer = SimpleNamespace(kv_cache=(dense,), hisparse_block_stride=3)
+    cls(torch.device("cpu"), [_group(["indexer"])], [1], {"indexer": layer}, 4)
+    owned = parent.call_args.kwargs["static_forward_context"]["indexer"].kv_cache
+    assert owned.shape[0] == 4
+    owned.zero_()
+    assert dense.flatten().tolist() == [0, 1, 2, 0, 4, 5, 0, 7, 8, 0]
