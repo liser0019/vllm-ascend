@@ -1063,3 +1063,46 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+def test_ordered_groups_share_one_live_schedule_per_build(monkeypatch):
+    config = QLIMetadataConfig(32, 128, 1)
+    a, b = QLIMetadataBuffers(config, 4), QLIMetadataBuffers(config, 4)
+    op = Mock(side_effect=lambda **kw: kw["seqused_k"].clone())
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", op, raising=False)
+    common = _make_common_metadata()
+    starts, lengths = common.query_start_loc, common.seq_lens[:2]
+    common.ordered_qli_schedules = {}
+    first = a.build_ordered(common, 1, starts, lengths)
+    assert b.build_ordered(common, 2, starts[:], lengths[:]) is first
+    assert op.call_count == 1
+    assert b.build_ordered(common, 2, starts, lengths.clone()) is not first
+    assert op.call_count == 2
+    common.ordered_qli_schedules = {}
+    lengths.add_(7)
+    refreshed = a.build_ordered(common, 1, starts, lengths)
+    assert b.build_ordered(common, 2, starts, lengths) is refreshed
+    assert refreshed.metadata.data_ptr() == first.metadata.data_ptr()
+    torch.testing.assert_close(first.metadata, lengths.int())
+    assert op.call_count == 3
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_ordered_mtp_only_skips_topk_schedule(monkeypatch, reuse):
+    builder = _make_builder(num_speculative_tokens=3, hisparse_stride=3)
+    config = QLIMetadataConfig(32, 128, 1)
+    builder._ordered_buffers = QLIMetadataBuffers(config, 4)
+    builder._qli_metadata_buffers = QLIMetadataBuffers(config, 4)
+    op = Mock(side_effect=lambda **kw: kw["seqused_k"].clone())
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_quant_lightning_indexer_v2_metadata", op, raising=False)
+    monkeypatch.setattr(indexer_module, "get_cos_and_sin_mla", lambda *a, **kw: (torch.zeros(5, 1, 1, 8),) * 2)
+    common = _make_common_metadata()
+    common.slot_mapping = torch.tensor([129, 33, -1, 257])
+    common.mtp_reuses_topk = reuse
+    common.ordered_qli_schedules = {}
+    metadata = builder.build(0, common)
+    assert op.call_count == int(not reuse)
+    assert (metadata.ordered_qli_inputs is None) == reuse
+    assert metadata.qli_inputs is None
+    assert metadata.slot_mapping.tolist() == [385, 33, -1, 769]
+    torch.testing.assert_close(metadata.block_table, common.block_table_tensor[:2] * 3)
