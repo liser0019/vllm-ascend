@@ -299,6 +299,19 @@ class TestAscendConfig(TestBase):
                     self.assertFalse(result.scheduler_config.recompute_scheduler_enable)
                     self.assertEqual(result.finegrained_tp_config.oproj_tensor_parallel_size, otp_size)
 
+    def test_hisparse_explicit_fp8_cache_recipe_is_independent_of_projection(self):
+        description = {
+            "model.layers.0.self_attn.indexer.wq_b.weight": "W8A8_MXFP8",
+            "model.layers.6.self_attn.indexer.wq_b.weight": "W8A8_MXFP8",
+            "model.layers.6.self_attn.indexer.quant_type": "FP8_DYNAMIC",
+        }
+        quant_config = SimpleNamespace(quant_description=description)
+        layers, names = AscendConfig._parse_sparse_li_layers_from_quant_config(
+            quant_config, ("INT8_DYNAMIC", "W8A8_MXFP8"), prefer_explicit_fp8=True
+        )
+        self.assertEqual(layers, {6})
+        self.assertEqual(names, {"model.layers.6.self_attn"})
+
     def test_sparse_li_c8_layer_filter_uses_indexer_quant_type(self):
         config = self._make_sparse_li_c8_config(
             {
