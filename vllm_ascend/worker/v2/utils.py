@@ -138,14 +138,16 @@ def torch_cuda_wrapper():
         torch.cuda.stream = torch.npu.stream
         torch.cuda.default_stream = torch.npu.default_stream
         torch.cuda.current_stream = torch.npu.current_stream
-        if not vllm_version_is("0.35.0"):
-            from vllm.v1.worker.gpu import cudagraph_utils, model_runner, pp_utils
+        from vllm.v1.worker.gpu import cudagraph_utils
 
-            # vLLM #73039 shares a CUDA thread-local stream cache between
-            # MRv2 and graph capture. NPU stream switches bypass that cache.
+        # vLLM 0.35 already caches current_stream in graph capture. HiSparse
+        # prefetch can populate that cache before the capture stream is active.
+        cudagraph_utils.current_stream = torch.npu.current_stream
+        if not vllm_version_is("0.35.0"):
+            from vllm.v1.worker.gpu import model_runner, pp_utils
+
             model_runner.current_stream = torch.npu.current_stream
             pp_utils.current_stream = torch.npu.current_stream
-            cudagraph_utils.current_stream = torch.npu.current_stream
         torch.cuda.graph_pool_handle = torch.npu.graph_pool_handle
         torch.cuda.CUDAGraph = UpdatableGraph
         torch.cuda.graph = torch_npu_graph_wrapper
