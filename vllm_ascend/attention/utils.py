@@ -501,6 +501,9 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
+    # Shared across indexer groups within one metadata build only.
+    ordered_qli_schedules: dict[object, Any] | None = None
+    mtp_reuses_topk: bool = False
 
     # Ascend attaches a context to target batches. Main also marks dummy
     # batches that use partitioned slot mappings without a global context.
@@ -541,6 +544,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
             **({} if vllm_version_is("0.35.0") else {"pcp_partitioned": self._pcp_partitioned}),
             pcp_cache_group_idx=self.pcp_cache_group_idx,
             draft_index=self.draft_index,
+            mtp_reuses_topk=self.mtp_reuses_topk,
             decode_token_per_req=self.decode_token_per_req,
             # NOTE: keep all tokens for block_table_tensor and slot_mapping otherwise
             # there will be error about shape mismatch during reshape and cache.
