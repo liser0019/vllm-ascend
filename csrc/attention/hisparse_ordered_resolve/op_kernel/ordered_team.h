@@ -32,6 +32,14 @@ constexpr int MaxWords = MaxHotSlots / 32;
 constexpr int MergeCapacity = 8704;
 constexpr int MergeScratch = MaxHotSlots, MergedPairs = MergeScratch + 2 * MergeCapacity;
 constexpr int Snapshot = 2 * MaxHotSlots;
+// Four query rows leave the second half of the route buffer free. Keep the
+// 16-bit LRU and the 32-bit Host page table there until refills are committed.
+constexpr int Mtp3Rows = 4;
+constexpr int PrefetchSlots = Mtp3Rows * kTopK;
+constexpr int EarlySnapshot = Mtp3Rows * kTopK;
+constexpr int RetainedPages = EarlySnapshot + PrefetchSlots / 2;
+constexpr int MaxRetainedPages = 4096;
+static_assert(RetainedPages + MaxRetainedPages <= MergeScratch);
 constexpr int Peers = Snapshot + MaxHotSlots / 2;
 constexpr int MissMask = Peers + 4 * (2 * MaxWords + 16);
 constexpr int MissBase = MissMask + MaxWords;
@@ -59,20 +67,31 @@ constexpr int ScanTmp = HotPages + 128;
 constexpr int UniqueTokens = MergeScratch + 12288;
 constexpr int MaxCachedTokens = Snapshot - UniqueTokens;
 constexpr int CachedHostPages = MergeScratch + 8192;
-static_assert(CachedHostPages + 4096 == UniqueTokens);
+static_assert(CachedHostPages + MaxRetainedPages == UniqueTokens);
 static_assert((ScanTmp + 128 + 2 * kDescriptorWords) * 4 <= 216 * 1024);
 static_assert(PeerScratchEnd + 512 <= AboveCutoff && PageCache + 16384 <= AboveCutoff);
 static_assert(MergedPairs + 8192 <= SlotMatches && Snapshot + MaxHotSlots / 2 <= SlotMatches);
 static_assert(MissBase + MaxWords <= HitBase);
 
-__simt_callee__ inline int exclusive_scan(LocalWords scratch, int value, int tid, int& total) {
-  int lane = tid & 31, warp = tid >> 5;
-  int n = value;
+__simt_callee__ inline int warp_inclusive_sum(int value, int lane) {
 #pragma unroll
   for (int delta = 1; delta < 32; delta *= 2) {
-    int v = asc_shfl_up(n, delta, 32);
-    if (lane >= delta) n += v;
+    int prior = asc_shfl_up(value, delta, 32);
+    if (lane >= delta) value += prior;
   }
+  return value;
+}
+
+// Each lane scans two adjacent words. Only lane zero consumes the warp total.
+__simt_callee__ inline int scan_word_pairs(int a, int b, int lane, int& total) {
+  int n = warp_inclusive_sum(a + b, lane);
+  total = asc_shfl_down(n, 31, 32);
+  return n - a - b;
+}
+
+__simt_callee__ inline int exclusive_scan(LocalWords scratch, int value, int tid, int& total) {
+  int lane = tid & 31, warp = tid >> 5;
+  int n = warp_inclusive_sum(value, lane);
   if (lane == 31) scratch[warp] = n;
   asc_syncthreads();
   if (warp == 0) {
@@ -120,10 +139,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void open_request(Params pa
 // Keep the uniform partition if the quartiles do not form four distinct ranges.
 __simt_callee__ inline void adjust_mtp_partition(LocalWords scratch, int rows, int teamSize, int rank, int lower,
                                                  int upper, int& low, int& high) {
-  // Average the three quartiles across the four sorted rows. Shared boundaries
-  // keep repeated positions on the same core even for tail-heavy selections.
+  // Probe just before each quartile to balance tail-heavy selections. All
+  // rows share the same boundaries so repeated tokens stay on one core.
+  constexpr int probeOffset = 64;
   constexpr int quartileAlignment = 4 * PartitionAlignment;
-  if (rows == 4 && teamSize == 4 && upper - lower >= quartileAlignment && upper - lower <= CompactTokenLimit &&
+  if (rows == Mtp3Rows && teamSize == 4 && upper - lower >= quartileAlignment && upper - lower <= CompactTokenLimit &&
       scratch[ValidColumns] == kTopK && scratch[ValidColumns + 1] == kTopK && scratch[ValidColumns + 2] == kTopK &&
       scratch[ValidColumns + 3] == kTopK) {
     int boundary[5] = {lower, 0, 0, 0, upper};
@@ -131,7 +151,8 @@ __simt_callee__ inline void adjust_mtp_partition(LocalWords scratch, int rows, i
     for (int part = 1; part < 4; ++part) {
       int sum = 0;
 #pragma unroll
-      for (int r = 0; r < 4; ++r) sum += scratch[r * kTopK + part * (kTopK / 4)] & (kCutoffBit - 1);
+      for (int r = 0; r < Mtp3Rows; ++r)
+        sum += scratch[r * kTopK + part * (kTopK / 4) - probeOffset] & (kCutoffBit - 1);
       boundary[part] = ((sum + quartileAlignment / 2) / quartileAlignment) * PartitionAlignment;
     }
     if (lower < boundary[1] && boundary[1] < boundary[2] && boundary[2] < boundary[3] && boundary[3] < upper) {
@@ -150,7 +171,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int rows = int(params[RowLimit]) - int(params[FirstRow]), first = params[FirstRow], state = params[StateIndex];
   const int rank = params[CoreRank], teamSize = params[CoresPerRequest];
-  const int row = tid / 64;
+  const int boundsRow = tid / 64;
   const bool writes = params[HasWrites];
   const int base = writes ? ((GlobalRows)params[Lengths])[request] - rows : 0;
   GlobalRows source = (GlobalRows)params[HostTable] + request * params[SourceStride];
@@ -162,9 +183,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
         !writes ? -1 : (params[Slots64] ? ((GlobalI64)params[WriteSlots])[r] : ((GlobalRows)params[WriteSlots])[r]);
     scratch[Written + tid] = p >= 128 && p < 0x7fffffff ? int(p) : -1;
   }
-  if (row < rows && !(warp & 1)) {
-    int n = lower_bound(scratch + row * kTopK, 1 << 20, lane);
-    if (!lane) scratch[ValidColumns + row] = n;
+  if (boundsRow < rows && !(warp & 1)) {
+    int n = lower_bound(scratch + boundsRow * kTopK, 1 << 20, lane);
+    if (!lane) scratch[ValidColumns + boundsRow] = n;
   }
   if (tid < int(params[Capacity]) / 128) {
     int page = ((GlobalRows)params[HotTable])[request * params[HotStride] + tid];
@@ -187,17 +208,17 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
   int chunk = ((upper - lower + teamAlignment - 1) / teamAlignment) * PartitionAlignment;
   int low = min_int(upper, lower + rank * chunk), high = min_int(upper, low + chunk);
   adjust_mtp_partition(scratch, rows, teamSize, rank, lower, upper, low, high);
-  if (row < rows) {
-    int col = lower_bound(scratch + row * kTopK, (warp & 1) ? high : low, lane);
-    if (!lane) scratch[((warp & 1) ? EndCol : BeginCol) + row] = col;
+  if (boundsRow < rows) {
+    int col = lower_bound(scratch + boundsRow * kTopK, (warp & 1) ? high : low, lane);
+    if (!lane) scratch[((warp & 1) ? EndCol : BeginCol) + boundsRow] = col;
   } else if (!(tid & 63)) {
-    scratch[BeginCol + row] = scratch[EndCol + row] = scratch[ValidColumns + row] = 0;
+    scratch[BeginCol + boundsRow] = scratch[EndCol + boundsRow] = scratch[ValidColumns + boundsRow] = 0;
   }
   asc_syncthreads();
-  int count = 0, padded = 0, offset = 0, nonemptyRows = 0;
+  int count = 0, padded = 0, paddedOffset = 0, nonemptyRows = 0;
   for (int r = 0; r < rows; ++r) {
     int len = scratch[EndCol + r] - scratch[BeginCol + r];
-    if (row == r) offset = padded;
+    if (boundsRow == r) paddedOffset = padded;
     padded += (len + 3) & ~3;
     count += len;
     nonemptyRows += len > 0;
@@ -211,17 +232,22 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
     params[FirstToken] = low;
     params[TokenLimit] = high;
   }
-  if (!(tid & 63)) scratch[RowOffset + row] = offset;
-  const int begin = scratch[BeginCol + row], end = scratch[EndCol + row];
-  const int stop = rank == teamSize - 1 && row < rows ? kTopK : end;
+  if (!(tid & 63)) scratch[RowOffset + boundsRow] = paddedOffset;
   // Nonnegative routes go straight to SFA. -1 denotes a hole.
   // Host routes start at -2-token and become -2-encodedUID after indexing.
   int hostReferences = 0;
   const int nHost = params[HostRows], nHot = params[HotRows], srcCols = params[SourceCols],
             devCols = params[ResidentCols];
+  const int hostPages = rows == Mtp3Rows && srcCols <= MaxRetainedPages ? RetainedPages : pages;
   scratch[AboveCutoff + tid] = scratch[CutoffTies + tid] = 0;
   asc_syncthreads();
-  for (int c = (begin & ~31) + (tid & 63); c - lane < stop; c += 64) {
+  // Two warps find each row's bounds. For MTP3, all four warps can map its columns.
+  const int lanesPerRow = rows == Mtp3Rows ? 128 : 64;
+  const int row = rows == Mtp3Rows ? tid >> 7 : tid >> 6;
+  const int begin = scratch[BeginCol + row], end = scratch[EndCol + row];
+  const int stop = rank == teamSize - 1 && row < rows ? kTopK : end;
+  const int offset = scratch[RowOffset + row];
+  for (int c = (begin & ~31) + (tid & (lanesPerRow - 1)); c - lane < stop; c += lanesPerRow) {
     const int pos = row * kTopK + c;
     const bool live = c >= begin && c < end && scratch[RowValid + row];
     int raw = live ? scratch[pos] : -1;
@@ -232,7 +258,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       int delta = token - base;
       physical = delta <= row ? scratch[Written + delta] : -1;
     }
-    int host = physical_row(scratch + pages, source, srcCols, token, 8192);
+    int host = physical_row(scratch + hostPages, source, srcCols, token, 8192);
     bool needsHost = !current && physical < 0 && unsigned(host) < unsigned(nHost);
     bool present = needsHost || unsigned(physical) < unsigned(nHot);
     unsigned strong = asc_ballot(present && raw < kCutoffBit), tie = asc_ballot(present && raw >= kCutoffBit);
@@ -249,12 +275,17 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
     }
   }
   asc_syncthreads();
-  int total = 0;
-  int packed = (__popc(unsigned(scratch[AboveCutoff + tid])) << 16) + __popc(unsigned(scratch[CutoffTies + tid]));
-  scratch[Prefix + tid] = exclusive_scan(scratch + ScanTmp, packed, tid, total);
-  asc_syncthreads();
-  if (tid < 8)
-    scratch[Summary + tid] = (tid == 7 ? total : scratch[Prefix + (tid + 1) * 64]) - scratch[Prefix + tid * 64];
+  // Prefix consumers use row-relative ranks. Inactive rows publish zero counts.
+  if (warp < 8) {
+    int i = warp * 64 + 2 * lane;
+    int a = (__popc(unsigned(scratch[AboveCutoff + i])) << 16) + __popc(unsigned(scratch[CutoffTies + i]));
+    int b = (__popc(unsigned(scratch[AboveCutoff + i + 1])) << 16) + __popc(unsigned(scratch[CutoffTies + i + 1]));
+    int total;
+    int prior = scan_word_pairs(a, b, lane, total);
+    scratch[Prefix + i] = prior;
+    scratch[Prefix + i + 1] = prior + a;
+    if (!lane) scratch[Summary + warp] = total;
+  }
   for (int step = 16; step; step >>= 1) hostReferences += asc_shfl_down(hostReferences, step, 32);
   if (!lane) scratch[ScanTmp + warp] = hostReferences;
   asc_syncthreads();
@@ -349,10 +380,31 @@ __simt_callee__ inline int index_sorted_tokens(Params params, LocalWords scratch
   }
   asc_syncthreads();
   int total;
-  int count = tid * 32 < size ? __popc(unsigned(scratch[HeadMask + tid])) : 0;
-  int prefix = exclusive_scan(scratch + ScanTmp, count, tid, total);
-  if (tid * 32 < size) scratch[HeadRank + tid] = prefix;
-  asc_syncthreads();
+  // One warp can rank four 32-bit words per lane without a block-wide scan.
+  constexpr int wordsPerLane = 4;
+  if (size <= 32 * wordsPerLane * 32) {
+    if (tid < 32) {
+      int sum = 0;
+      int localPrefix[wordsPerLane];
+#pragma unroll
+      for (int j = 0; j < wordsPerLane; ++j) {
+        int w = wordsPerLane * tid + j;
+        localPrefix[j] = sum;
+        if (w * 32 < size) sum += __popc(unsigned(scratch[HeadMask + w]));
+      }
+      int run = warp_inclusive_sum(sum, tid);
+#pragma unroll
+      for (int j = 0; j < wordsPerLane; ++j) scratch[HeadRank + wordsPerLane * tid + j] = run - sum + localPrefix[j];
+      if (tid == 31) scratch[ScanTmp] = run;
+    }
+    asc_syncthreads();
+    total = scratch[ScanTmp];
+  } else {
+    int count = tid * 32 < size ? __popc(unsigned(scratch[HeadMask + tid])) : 0;
+    int prefix = exclusive_scan(scratch + ScanTmp, count, tid, total);
+    if (tid * 32 < size) scratch[HeadRank + tid] = prefix;
+    asc_syncthreads();
+  }
   for (int i = tid; i < rounds * kThreads; i += kThreads) {
     int pos = i < size ? q[2 * i + 1] : -1;
     int key = i < size ? kDescendingKeyBase - q[2 * i] - low : -1;
@@ -434,9 +486,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void match_cached_tokens(Pa
   GlobalRows cachedTokens = (GlobalRows)params[CachedTokens] + state * capacity,
              hostRows = (GlobalRows)params[HostRowTags] + state * capacity;
   // A reused Host page may have changed even with an identical logical ID.
-  LocalWords cached = scratch + (compact ? Snapshot : MergedPairs);
+  const bool retained = params[RowLimit] - params[FirstRow] == Mtp3Rows && params[SourceCols] <= MaxRetainedPages;
+  LocalWords cached = scratch + (retained ? RetainedPages : (compact ? Snapshot : MergedPairs));
   const int cacheLimit = compact ? 8192 : (useSortedMerge ? 8192 : 0);
-  if (cacheLimit && params[SourceCols] <= cacheLimit) {
+  if (!retained && cacheLimit && params[SourceCols] <= cacheLimit) {
     for (int i = tid; i < params[SourceCols]; i += kThreads) cached[i] = source[i];
   }
   asc_syncthreads();
@@ -496,10 +549,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void match_cached_tokens(Pa
   }
 }
 
+__simt_callee__ inline LocalU16 lru_snapshot(Params params, LocalWords scratch) {
+  const bool staged = params[RowLimit] - params[FirstRow] == Mtp3Rows && params[Capacity] == PrefetchSlots;
+  return (LocalU16)(scratch + (staged ? EarlySnapshot : Snapshot));
+}
+
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions(Params params, LocalWords scratch) {
   int tid = threadIdx.x, uniqueTokens = params[UniqueCount], capacity = params[Capacity];
   auto flags = (__ubuf__ int16_t*)(scratch + SlotMatches);
-  auto snapshot = (LocalU16)(scratch + Snapshot);
+  auto snapshot = lru_snapshot(params, scratch);
   auto tokenOwner = scratch + MergeScratch;
   auto hits = (LocalU32)(scratch + Summary + SummaryWords), duplicateMask = hits + capacity / 32;
   bool invalid = false;
@@ -541,9 +599,20 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void plan_evictions(Params 
     if (!(tid & 31)) miss[i / 32] = mask;
   }
   asc_syncthreads();
-  int count;
-  int prefix = exclusive_scan(scratch + ScanTmp, tid * 32 < uniqueTokens ? __popc(miss[tid]) : 0, tid, count);
-  scratch[MissBase + tid] = prefix;
+  int count = 0;
+  if (uniqueTokens <= kTopK) {
+    if (tid < 32) {
+      int w = 2 * tid;
+      int a = w * 32 < uniqueTokens ? __popc(miss[w]) : 0;
+      int b = (w + 1) * 32 < uniqueTokens ? __popc(miss[w + 1]) : 0;
+      int prior = scan_word_pairs(a, b, tid, count);
+      scratch[MissBase + w] = prior;
+      scratch[MissBase + w + 1] = prior + a;
+    }
+  } else {
+    scratch[MissBase + tid] =
+        exclusive_scan(scratch + ScanTmp, tid * 32 < uniqueTokens ? __popc(miss[tid]) : 0, tid, count);
+  }
   asc_syncthreads();
   for (int i = tid; i < uniqueTokens; i += kThreads) {
     if (tokenOwner[i] < 0) tokenOwner[i] = -1 - scratch[MissBase + (i >> 5)] - count_prior_bits(miss[i >> 5], i);
@@ -588,7 +657,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     if (!tid) params[StateIndex] = uint64_t(-1);
     return;
   }
-  auto snapshot = (LocalU16)(scratch + Snapshot), victims = (LocalU16)(scratch + Victims);
+  auto snapshot = lru_snapshot(params, scratch), victims = (LocalU16)(scratch + Victims);
   GlobalRows hostRows = (GlobalRows)params[HostRowTags] + state * capacity;
   GlobalRows cachedTokens = (GlobalRows)params[CachedTokens] + state * capacity;
   auto order = (__gm__ int16_t*)params[Lru] + state * capacity;
@@ -599,6 +668,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
   scratch[PeerHit + tid] = hits;
   scratch[PeerDup + tid] = duplicates;
   scratch[HitBase + tid] = prefix;
+  // The one word covering our first victim already knows its exact interval.
+  const int victimBegin = 32 * tid - (prefix >> 16);
+  if (tid < words && victimBegin <= missOffset && missOffset < victimBegin + 32 - __popc(hits)) {
+    scratch[ScanTmp] = tid;
+  }
   asc_syncthreads();
   const int unmatched = capacity - (total >> 16);
   const int reclaims = totalMisses > unmatched ? totalMisses - unmatched : 0;
@@ -625,14 +699,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
   // Limit reads to this shard's interval of the old LRU and the
   // words containing its victims. An exceptional reclaim may span both.
   if (!reclaims && localMisses) {
-    int lo = 0, hi = words;
-    while (lo + 1 < hi) {
-      int w = (lo + hi) >> 1;
-      if (32 * w - (scratch[HitBase + w] >> 16) <= missOffset)
-        lo = w;
-      else
-        hi = w;
-    }
+    const int lo = scratch[ScanTmp];
     for (int r = 32 * lo + tid; r < capacity; r += kThreads) {
       int w = r >> 5;
       unsigned mask = scratch[PeerHit + w];
@@ -684,8 +751,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
     ((GlobalRows)params[SwapCounts])[first + tid] = n;
   }
   // The scan is complete. Reuse its scratch for each query's local refill mask.
+  unsigned lowMask = 0, highMask = 0;
   auto refillMask = (LocalU32)(scratch + ScanTmp);
-  if (params[RefillPlan] && tid < kRefillMaskWords * rows) refillMask[tid] = 0;
   for (int i = totalMisses + rank * kThreads + tid; i < rows * kTopK; i += teamSize * kThreads) {
     asc_stcg(src + i, int32_t{-1});
     asc_stcg(dst + i, int32_t{-1});
@@ -707,7 +774,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
       tokenOwner[i] = a < 0 ? ~value : value;
       if (a < 0) {
         int token = scratch[UniqueTokens + i];
-        int host = physical_row(scratch + CachedHostPages, source, columns, token, 4096);
+        int pages = rows == Mtp3Rows ? RetainedPages : CachedHostPages;
+        int host = physical_row(scratch + pages, source, columns, token, MaxRetainedPages);
         scratch[UniqueTokens + i] = host;
         asc_stcg(cachedTokens + slot, token);
         asc_stcg(hostRows + slot, host);
@@ -772,17 +840,32 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills(Params 
         // Duplicate reads have negative routes below -1 and still need Host data.
         if (value >= 0 && route != -1) {
           int group = dest >> 5;
-          asc_atomic_or(refillMask + row * kRefillMaskWords + (group >> 5), 1U << (group & 31));
+          unsigned bit = 1U << (group & 31);
+          lowMask |= group < 32 ? bit : 0;
+          highMask |= group >= 32 ? bit : 0;
         }
       }
     }
   }
   if (params[RefillPlan]) {
+    // Reconverge before shuffle, including lanes outside the last tile.
+#pragma unroll
+    for (int delta = 16; delta; delta >>= 1) {
+      lowMask |= asc_shfl_down(lowMask, delta, 32);
+      highMask |= asc_shfl_down(highMask, delta, 32);
+    }
+    if (!(tid & 31)) {
+      refillMask[tid >> 4] = lowMask;
+      refillMask[(tid >> 4) + 1] = highMask;
+    }
     asc_syncthreads();
     // Each core owns two words in the plan tail until the cross-core barrier.
     if (tid < rows * kRefillMaskWords) {
       GlobalRows out = (GlobalRows)params[RefillPlan] + (first + tid / kRefillMaskWords) * kRefillStride + kTopK;
-      asc_stcg(out + kRefillMaskWords * rank + (tid & 1), int32_t(refillMask[tid]));
+      const int warps = 1 << (shift - 5);
+      unsigned mask = 0;
+      for (int w = 0; w < warps; ++w) mask |= refillMask[((tid >> 1) * warps + w) * 2 + (tid & 1)];
+      asc_stcg(out + kRefillMaskWords * rank + (tid & 1), int32_t(mask));
     }
   }
 }
@@ -856,23 +939,28 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
       for (int r = 0; r < rows; ++r) AscendC::DataCopy(mem[r * kTopK], q[r * params[LogicalStride]], kTopK);
     const int pages = (rows == 1 || rows > 4) ? MergeScratch : MergedPairs;
     if (params[SourceCols] <= 8192)
-      stage_pages(mem[pages], (GlobalRows)params[HostTable] + request * params[SourceStride], params[SourceCols]);
+      stage_pages(mem[rows == Mtp3Rows && params[SourceCols] <= MaxRetainedPages ? RetainedPages : pages],
+                  (GlobalRows)params[HostTable] + request * params[SourceStride], params[SourceCols]);
     if (params[ResidentCols] <= 8192)
       stage_pages(mem[pages + 8192], (GlobalRows)params[ResidentTable] + params[StateIndex] * params[ResidentStride],
                   params[ResidentCols]);
     fence<AscendC::HardEvent::MTE2_V>(pipe);
+    AscendC::GlobalTensor<int16_t> lru;
+    lru.SetGlobalBuffer((__gm__ int16_t*)params[Lru] + params[StateIndex] * params[Capacity]);
+    const bool prefetchLru = rows == Mtp3Rows && params[Capacity] == PrefetchSlots;
+    if (prefetchLru) AscendC::DataCopy(mem[EarlySnapshot].ReinterpretCast<int16_t>(), lru, PrefetchSlots);
     asc_vf_call<map_selected_rows>(dim3(kThreads), params, scratch, request);
     fence<AscendC::HardEvent::V_S>(pipe);
     if (rows > 1 && params[UseSortedMerge]) merge_sorted_rows(storage, scratch, rows);
-    AscendC::GlobalTensor<int16_t> lru;
-    lru.SetGlobalBuffer((__gm__ int16_t*)params[Lru] + params[StateIndex] * params[Capacity]);
     asc_vf_call<match_cached_tokens>(dim3(kThreads), params, scratch, request);
-    fence<AscendC::HardEvent::V_MTE2>(pipe);
-    AscendC::DataCopy(mem[Snapshot].ReinterpretCast<int16_t>(), lru, int(params[Capacity]));
+    if (!prefetchLru) {
+      fence<AscendC::HardEvent::V_MTE2>(pipe);
+      AscendC::DataCopy(mem[Snapshot].ReinterpretCast<int16_t>(), lru, int(params[Capacity]));
+    }
     fence<AscendC::HardEvent::MTE2_V>(pipe);
     fence<AscendC::HardEvent::V_S>(pipe);
     if (params[UseSortedMerge] && params[TokenLimit] - params[FirstToken] <= CompactTokenLimit &&
-        params[UniqueCount] <= MaxCachedTokens && params[SourceCols] <= 4096)
+        params[UniqueCount] <= MaxCachedTokens && rows != Mtp3Rows && params[SourceCols] <= MaxRetainedPages)
       stage_pages(mem[CachedHostPages], (GlobalRows)params[HostTable] + request * params[SourceStride],
                   params[SourceCols]);
     asc_vf_call<plan_evictions>(dim3(kThreads), params, scratch);
