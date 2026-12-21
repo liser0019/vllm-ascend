@@ -8,6 +8,11 @@
 namespace {
 constexpr int kThreads = 512;
 constexpr int kTopK = 2048;
+// Each refill row reserves eight words after the routes. A bit covers 32 positions.
+constexpr int kRefillMaskWords = kTopK / (32 * 32);
+constexpr int kRefillTailWords = 8;
+constexpr int kRefillStride = kTopK + kRefillTailWords;
+static_assert(kTopK == 2048 && 4 * kRefillMaskWords == kRefillTailWords);
 constexpr int kCutoffBit = 1 << 30;
 constexpr int kDescendingKeyBase = 0x40000000;
 constexpr int kDescriptorWords = 64;  // Parameter area, measured in 64-bit entries.
@@ -83,7 +88,8 @@ __simt_callee__ inline void clear_rows(Params params, int first, int end) {
   for (int row = first; row < end; ++row) {
     if (threadIdx.x == 0) ((GlobalRows)params[SwapCounts])[row] = 0;
     if (params[RefillPlan]) {
-      GlobalRows plan = (GlobalRows)params[RefillPlan] + row * (kTopK + 8);
+      GlobalRows plan = (GlobalRows)params[RefillPlan] + row * kRefillStride;
+      if (threadIdx.x < kRefillTailWords) asc_stcg(plan + kTopK + threadIdx.x, int32_t{0});
       for (int col = threadIdx.x; col < kTopK; col += kThreads) asc_stcg(plan + col, int32_t{-1});
     }
     for (int col = threadIdx.x; col < kTopK; col += kThreads) {
