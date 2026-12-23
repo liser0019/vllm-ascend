@@ -146,11 +146,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void scan_prefix_fallback(P
   int s2 = sp0;
   if (sp0 == vl && vl > 64) {
     const int limit = vl - 64;
-    for (int c = colOffset; c < limit; c += lanesPerRow) {
-      int curr = rowPtr[c] & (kCutoffBit - 1);
+    const int limitPadded = (limit + 31) & ~31;
+    for (int c = colOffset; c < limitPadded; c += lanesPerRow) {
+      int curr = c < limit ? (rowPtr[c] & (kCutoffBit - 1)) : 0;
       int prev = asc_shfl_up(curr, 1, 32);
-      if (!lane) prev = c > 0 ? (rowPtr[c - 1] & (kCutoffBit - 1)) : -1;
-      unsigned brk = asc_ballot(c > 0 && curr <= prev);
+      if (!lane) prev = (c > 0 && c < limit) ? (rowPtr[c - 1] & (kCutoffBit - 1)) : -1;
+      unsigned brk = asc_ballot(c > 0 && c < limit && curr <= prev);
       if (brk && s2 == vl) s2 = (c - lane) + __builtin_ctz(brk);
     }
   }
@@ -243,24 +244,6 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
       spArr[r] = sp;
       if (sp < vl) {
         anyMerge = true;
-        if ((sp & 3) != 0) {
-          int M = vl - sp;
-          auto tailDst64 = (__ubuf__ int64_t*)(scratch + kTailStageBase + r * 256);
-          int j = 0;
-          for (; j + 3 < M; j += 4) {
-            int t0 = rowPtr[sp + j + 0] & (kCutoffBit - 1);
-            int t1 = rowPtr[sp + j + 1] & (kCutoffBit - 1);
-            int t2 = rowPtr[sp + j + 2] & (kCutoffBit - 1);
-            int t3 = rowPtr[sp + j + 3] & (kCutoffBit - 1);
-            tailDst64[j + 0] = int64_t(int32_t(t0 + kNegFloatBase));
-            tailDst64[j + 1] = int64_t(int32_t(t1 + kNegFloatBase));
-            tailDst64[j + 2] = int64_t(int32_t(t2 + kNegFloatBase));
-            tailDst64[j + 3] = int64_t(int32_t(t3 + kNegFloatBase));
-          }
-          for (; j < M; ++j) {
-            tailDst64[j] = int64_t(int32_t((rowPtr[sp + j] & (kCutoffBit - 1)) + kNegFloatBase));
-          }
-        }
       } else if (vl > 64) {
         anyMiss = true;
       }
@@ -280,9 +263,28 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
         spArr[r] = scratch[ScanTmp + 4 * r + 1];
         if (spArr[r] < vlArr[r]) anyMerge = true;
       }
-    } else {
-      fence<AscendC::HardEvent::S_V>(pipe);
     }
+
+    // For any unaligned split point ((sp & 3) != 0), stage ONLY the 1..3 leading
+    // elements of segment 2 into 32B-aligned kTailStageBase + r * 8 and merge
+    // [0..sp), [sp..headEnd), [headEnd..vl) with a single 3-way hardware MrgSort.
+    // Works for every possible M in [1..2047] with zero UB overflow and zero V_S stall.
+    if (anyMerge) {
+      for (int r = 0; r < batchRows; ++r) {
+        const int sp = spArr[r], vl = vlArr[r];
+        if (sp < vl && (sp & 3) != 0) {
+          const int spAlign = (sp + 3) & ~3;
+          const int headEnd = spAlign < vl ? spAlign : vl;
+          const int headLen = headEnd - sp;
+          LocalWords rowPtr = scratch + (batchStart + r) * kTopK;
+          auto tailDst64 = (__ubuf__ int64_t*)(scratch + kTailStageBase + r * 8);
+          for (int j = 0; j < headLen; ++j) {
+            tailDst64[j] = int64_t(int32_t((rowPtr[sp + j] & (kCutoffBit - 1)) + kNegFloatBase));
+          }
+        }
+      }
+    }
+    fence<AscendC::HardEvent::S_V>(pipe);
     if (!anyMerge) { AscendC::PipeBarrier<PIPE_V>(); continue; }
 
     // Speculative Vector Pack already ran in parallel with Scalar scan! Just barrier before MrgSort.
@@ -296,23 +298,32 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
         continue;
       }
       if (vl != kTopK) allFullMerged = false;
-      uint16_t M = uint16_t(vl - sp);
       int srcBase = MergeScratch + r * (2 * kTopK);
-      int seg2Base = ((sp & 3) == 0) ? (srcBase + 2 * sp) : (kTailStageBase + r * 256);
-      if ((sp & 3) != 0 && M > 128) {
-        auto dst64 = (__ubuf__ int64_t*)(scratch + kTailStageBase);
-        auto src64 = (__ubuf__ int64_t*)(scratch + srcBase + 2 * sp);
-        fence<AscendC::HardEvent::V_S>(pipe);
-        for (int j = 0; j < M; ++j) dst64[j] = src64[j];
-        seg2Base = kTailStageBase;
-        fence<AscendC::HardEvent::S_V>(pipe);
-      }
       int dstBase = MergedPairs + r * (2 * kTopK);
-      AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[seg2Base], storage[srcBase], storage[srcBase]};
-      uint16_t lens[4]{uint16_t(sp), M, 0, 0};
       uint32_t consumed[4]{};
-      AscendC::MrgSort<float, false>(storage[dstBase], src, lens, consumed, 0b0011, 1);
-      if ((sp & 3) != 0 && M > 128) AscendC::PipeBarrier<PIPE_V>();
+      if ((sp & 3) == 0) {
+        uint16_t M = uint16_t(vl - sp);
+        AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[srcBase + 2 * sp], storage[srcBase],
+                                           storage[srcBase]};
+        uint16_t lens[4]{uint16_t(sp), M, 0, 0};
+        AscendC::MrgSort<float, false>(storage[dstBase], src, lens, consumed, 0b0011, 1);
+      } else {
+        const int spAlign = (sp + 3) & ~3;
+        const int headEnd = spAlign < vl ? spAlign : vl;
+        const uint16_t headLen = uint16_t(headEnd - sp);
+        const uint16_t tailLen = uint16_t(vl - headEnd);
+        const int headBase = kTailStageBase + r * 8;
+        if (tailLen == 0) {
+          AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[headBase], storage[srcBase], storage[srcBase]};
+          uint16_t lens[4]{uint16_t(sp), headLen, 0, 0};
+          AscendC::MrgSort<float, false>(storage[dstBase], src, lens, consumed, 0b0011, 1);
+        } else {
+          AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[headBase], storage[srcBase + 2 * spAlign],
+                                             storage[srcBase]};
+          uint16_t lens[4]{uint16_t(sp), headLen, tailLen, 0};
+          AscendC::MrgSort<float, false>(storage[dstBase], src, lens, consumed, 0b0111, 1);
+        }
+      }
     }
     AscendC::PipeBarrier<PIPE_V>();
 
