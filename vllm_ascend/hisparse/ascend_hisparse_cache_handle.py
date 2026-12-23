@@ -119,6 +119,9 @@ class AscendHiSparseCacheHandle:
         plan = ops.workspace.first_refs[: rows * plan_width].view(rows, plan_width)
         host_block_table = get_host_block_table(cache)
         assert host_block_table is not None
+        # The fused planner always emits the compact swap list alongside the
+        # fused plan. Only groups with followers submit Gather operations.
+        emit_swaps = prefetch_followers or ops.plan_inputs is not None
         ops.hisparse_resolve_residency(
             runtime.host_cache,
             runtime.hot.cache,
@@ -137,9 +140,9 @@ class AscendHiSparseCacheHandle:
             host_block_table,
             block_size,
             None,
-            shared.swap_host_physical_rows[shared_rows] if prefetch_followers else None,
-            shared.swap_device_physical_rows[shared_rows] if prefetch_followers else None,
-            shared.swap_counts[shared_rows] if prefetch_followers else None,
+            shared.swap_host_physical_rows[shared_rows] if emit_swaps else None,
+            shared.swap_device_physical_rows[shared_rows] if emit_swaps else None,
+            shared.swap_counts[shared_rows] if emit_swaps else None,
             cache.block_table,
             cache.view.block_size,
             num_valid_rows,
