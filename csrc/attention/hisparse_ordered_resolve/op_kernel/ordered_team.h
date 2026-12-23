@@ -170,6 +170,21 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void scan_prefix_fallback(P
   }
 }
 
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void unpack_merged_cutoff(
+    LocalWords scratch, int batchStart, int batchRows, uint32_t mergeMask) {
+  const int tid = threadIdx.x;
+  for (int r = 0; r < batchRows; ++r) {
+    if (!((mergeMask >> r) & 1U)) continue;
+    const int vl = scratch[ValidColumns + batchStart + r];
+    LocalWords dst = scratch + (batchStart + r) * kTopK;
+    LocalWords src = scratch + MergedPairs + r * (2 * kTopK);
+    for (int c = tid; c < vl; c += kThreads) {
+      const uint32_t u = uint32_t(src[2 * c]) + uint32_t(kNegFloatInv);
+      dst[c] = int32_t((u >> 1) | ((u & 1U) << 30));
+    }
+  }
+}
+
 __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params params,
                                          AscendC::LocalTensor<float> storage, LocalWords scratch, int rows) {
   auto memI32 = storage.ReinterpretCast<int32_t>();
@@ -179,10 +194,12 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
     const int totalElems = batchRows * kTopK;
     auto rawIn = memI32[batchStart * kTopK];
     auto keysTmp = memI32[MergedPairs];
-    // Speculatively launch Vector Pack IMMEDIATELY so it runs in parallel with Scalar tail scan + MTE2!
-    AscendC::Adds(keysTmp, rawIn, kNegFloatBase, totalElems);
+    // Speculatively encode 2 * token + kNegFloatBase in parallel with Scalar tail scan.
+    // Bit 0 carries the GT(0)/EQ(1) segment tag through hardware MrgSort so downstream
+    // commit_refills restores the exact [GT_asc | EQ_asc] attention order of native Indexer.
+    AscendC::Add(keysTmp, rawIn, rawIn, totalElems);
     AscendC::PipeBarrier<PIPE_V>();
-    AscendC::Cast<int64_t, int32_t>(memI64[MergeScratch / 2], keysTmp, AscendC::RoundMode::CAST_NONE, totalElems);
+    AscendC::Adds(keysTmp, keysTmp, kNegFloatBase, totalElems);
 
     int spArr[4]{};
     int vlArr[4]{};
@@ -265,21 +282,26 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
       }
     }
 
-    // For any unaligned split point ((sp & 3) != 0), stage ONLY the 1..3 leading
-    // elements of segment 2 into 32B-aligned kTailStageBase + r * 8 and merge
-    // [0..sp), [sp..headEnd), [headEnd..vl) with a single 3-way hardware MrgSort.
-    // Works for every possible M in [1..2047] with zero UB overflow and zero V_S stall.
+    // For any 32B-unaligned split point ((sp & 7) != 0), stage ONLY the 1..7 leading
+    // elements of segment 2 (with is_eq=1 in LSB) into 32B-aligned kTailStageBase + r * 16.
+    // The aligned tail [spAlign8..vl) is tagged with +1 via Vector Adds and merged in one
+    // 3-way hardware MrgSort. Works for all M in [1..2047] with zero overflow and zero V_S stall.
+    uint32_t mergeMask = 0;
     if (anyMerge) {
       for (int r = 0; r < batchRows; ++r) {
         const int sp = spArr[r], vl = vlArr[r];
-        if (sp < vl && (sp & 3) != 0) {
-          const int spAlign = (sp + 3) & ~3;
-          const int headEnd = spAlign < vl ? spAlign : vl;
-          const int headLen = headEnd - sp;
-          LocalWords rowPtr = scratch + (batchStart + r) * kTopK;
-          auto tailDst64 = (__ubuf__ int64_t*)(scratch + kTailStageBase + r * 8);
-          for (int j = 0; j < headLen; ++j) {
-            tailDst64[j] = int64_t(int32_t((rowPtr[sp + j] & (kCutoffBit - 1)) + kNegFloatBase));
+        if (sp < vl) {
+          mergeMask |= (1U << r);
+          if ((sp & 7) != 0) {
+            const int spAlign8 = (sp + 7) & ~7;
+            const int headEnd = spAlign8 < vl ? spAlign8 : vl;
+            const int headLen = headEnd - sp;
+            LocalWords rowPtr = scratch + (batchStart + r) * kTopK;
+            auto tailDst64 = (__ubuf__ int64_t*)(scratch + kTailStageBase + r * 16);
+            for (int j = 0; j < headLen; ++j) {
+              const int32_t tok = rowPtr[sp + j] & (kCutoffBit - 1);
+              tailDst64[j] = int64_t(int32_t((tok << 1) + 1 + kNegFloatBase));
+            }
           }
         }
       }
@@ -287,38 +309,46 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
     fence<AscendC::HardEvent::S_V>(pipe);
     if (!anyMerge) { AscendC::PipeBarrier<PIPE_V>(); continue; }
 
-    // Speculative Vector Pack already ran in parallel with Scalar scan! Just barrier before MrgSort.
+    AscendC::PipeBarrier<PIPE_V>();
+    bool anyAlignedSeg2 = false;
+    for (int r = 0; r < batchRows; ++r) {
+      const int sp = spArr[r], vl = vlArr[r];
+      if (sp >= vl) continue;
+      const int spAlign8 = (sp + 7) & ~7;
+      if (spAlign8 < vl) {
+        auto seg2Keys = memI32[MergedPairs + r * kTopK + spAlign8];
+        AscendC::Adds(seg2Keys, seg2Keys, int32_t(1), vl - spAlign8);
+        anyAlignedSeg2 = true;
+      }
+    }
+    if (anyAlignedSeg2) AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Cast<int64_t, int32_t>(memI64[MergeScratch / 2], keysTmp, AscendC::RoundMode::CAST_NONE, totalElems);
     AscendC::PipeBarrier<PIPE_V>();
 
-    bool allFullMerged = true;
     for (int r = 0; r < batchRows; ++r) {
       int sp = spArr[r], vl = vlArr[r];
-      if (sp >= vl) {
-        allFullMerged = false;
-        continue;
-      }
-      if (vl != kTopK) allFullMerged = false;
+      if (sp >= vl) continue;
       int srcBase = MergeScratch + r * (2 * kTopK);
       int dstBase = MergedPairs + r * (2 * kTopK);
       uint32_t consumed[4]{};
-      if ((sp & 3) == 0) {
+      if ((sp & 7) == 0) {
         uint16_t M = uint16_t(vl - sp);
         AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[srcBase + 2 * sp], storage[srcBase],
                                            storage[srcBase]};
         uint16_t lens[4]{uint16_t(sp), M, 0, 0};
         AscendC::MrgSort<float, false>(storage[dstBase], src, lens, consumed, 0b0011, 1);
       } else {
-        const int spAlign = (sp + 3) & ~3;
-        const int headEnd = spAlign < vl ? spAlign : vl;
+        const int spAlign8 = (sp + 7) & ~7;
+        const int headEnd = spAlign8 < vl ? spAlign8 : vl;
         const uint16_t headLen = uint16_t(headEnd - sp);
         const uint16_t tailLen = uint16_t(vl - headEnd);
-        const int headBase = kTailStageBase + r * 8;
+        const int headBase = kTailStageBase + r * 16;
         if (tailLen == 0) {
           AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[headBase], storage[srcBase], storage[srcBase]};
           uint16_t lens[4]{uint16_t(sp), headLen, 0, 0};
           AscendC::MrgSort<float, false>(storage[dstBase], src, lens, consumed, 0b0011, 1);
         } else {
-          AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[headBase], storage[srcBase + 2 * spAlign],
+          AscendC::MrgSortSrcList<float> src{storage[srcBase], storage[headBase], storage[srcBase + 2 * spAlign8],
                                              storage[srcBase]};
           uint16_t lens[4]{uint16_t(sp), headLen, tailLen, 0};
           AscendC::MrgSort<float, false>(storage[dstBase], src, lens, consumed, 0b0111, 1);
@@ -327,28 +357,9 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
     }
     AscendC::PipeBarrier<PIPE_V>();
 
-    // Unpack merged negative-float keys back to ascending int32 token IDs.
-    if (allFullMerged) {
-      AscendC::Cast<int32_t, int64_t>(rawIn, memI64[MergedPairs / 2], AscendC::RoundMode::CAST_NONE, totalElems);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Adds(rawIn, rawIn, kNegFloatInv, totalElems);
-      AscendC::PipeBarrier<PIPE_V>();
-    } else {
-      for (int r = 0; r < batchRows; ++r) {
-        if (spArr[r] >= vlArr[r]) continue;
-        int vl = vlArr[r];
-        auto dstRow = memI32[(batchStart + r) * kTopK];
-        AscendC::Cast<int32_t, int64_t>(dstRow, memI64[MergedPairs / 2 + r * kTopK], AscendC::RoundMode::CAST_NONE, vl);
-      }
-      AscendC::PipeBarrier<PIPE_V>();
-      for (int r = 0; r < batchRows; ++r) {
-        if (spArr[r] >= vlArr[r]) continue;
-        int vl = vlArr[r];
-        auto dstRow = memI32[(batchStart + r) * kTopK];
-        AscendC::Adds(dstRow, dstRow, kNegFloatInv, vl);
-      }
-      AscendC::PipeBarrier<PIPE_V>();
-    }
+    // Unpack merged keys back to ascending int32 token IDs with kCutoffBit restored on EQ tokens.
+    asc_vf_call<unpack_merged_cutoff>(dim3(kThreads), scratch, batchStart, batchRows, mergeMask);
+    AscendC::PipeBarrier<PIPE_V>();
   }
 }
 
