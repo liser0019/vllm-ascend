@@ -160,11 +160,12 @@ def supports_resolve_plan(runtime, config, topk: int) -> bool:
 
 def build_plan_inputs(cache, metadata):
     """Return decode-only resolve-plan inputs when microbatch offsets are zero."""
-    from vllm_ascend.utils import vllm_version_is
-
     if metadata.num_prefills:
         return None
-    if not vllm_version_is("0.35.0") and (cache.forward.request_offset != 0 or cache.forward.token_offset != 0):
+    # vLLM 0.36 keeps batch fields on the handle. Only the forward view
+    # carries microbatch offsets, so check the handle rather than its version.
+    forward = getattr(cache, "forward", None)
+    if forward is not None and (forward.request_offset != 0 or forward.token_offset != 0):
         return None
     seq_lens, slot_mapping = metadata.seq_lens, cache.slot_mapping
     if seq_lens is None or slot_mapping is None:
