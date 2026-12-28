@@ -236,7 +236,7 @@ class AscendHiSparseBackend(HiSparseBackend):
         if runtime is group.leader:
             workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
             dgi = getattr(group, "device_global_indices", None)
-            if workspace.cached_tokens_state is not None and isinstance(dgi, torch.Tensor):
+            if workspace is not None and workspace.cached_tokens_state is not None and isinstance(dgi, torch.Tensor):
                 workspace.cached_tokens_state.bind_shared_dgi(dgi)
         else:
             leader_ops = group.leader.cache_ops

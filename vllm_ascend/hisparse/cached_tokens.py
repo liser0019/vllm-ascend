@@ -146,12 +146,10 @@ def supports_fast_residency(runtime, config, topk: int) -> bool:
 
 def build_fast_residency_inputs(cache, metadata):
     """Return decode-subbatch inputs for the A5 multi-core residency path."""
-    from vllm_ascend.utils import vllm_version_is
-
     query_start_loc = metadata.query_start_loc
     if query_start_loc is None:
         return None
-    forward = None if vllm_version_is("0.36.0") else getattr(cache, "forward", None)
+    forward = getattr(cache, "forward", None)
     has_microbatch_offset = forward is not None and (forward.request_offset != 0 or forward.token_offset != 0)
     # Under PCP or non-zero microbatch offsets, slot_mapping may be cross-rank gathered
     # or step-global; resolve current tokens directly through the updated resident table.
