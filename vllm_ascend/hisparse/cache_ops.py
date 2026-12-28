@@ -60,6 +60,7 @@ class ResolverWorkspace:
         max_topk: int | None = None,
         overlap: bool = False,
         gather: bool = False,
+        cached_tokens_requests: int = 0,
     ) -> None:
         if not 0 < max_union_rows <= hot_size <= 32768 or max_rows <= 0:
             raise ValueError("HiSparse requires 0 < union <= hot_size <= 32768 and positive max_rows")
@@ -69,6 +70,11 @@ class ResolverWorkspace:
         self.max_topk = hot_size if max_topk is None else max_topk
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
+        self.cached_tokens_state = None
+        if cached_tokens_requests:
+            from vllm_ascend.hisparse.cached_tokens import CachedTokensState
+
+            self.cached_tokens_state = CachedTokensState(cached_tokens_requests, hot_size, device)
         self.native = _load_resolver()
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
         # One resolved Host row per selected token, not per Hot-cache slot.
@@ -146,6 +152,7 @@ class HiSparseNPUOps:
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
+        self.fast_residency_inputs: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
@@ -289,6 +296,18 @@ class HiSparseNPUOps:
         resolve = workspace.native.hisparse_resolve_residency
         if plan is not None:
             resolve = resolve.c8
+        fast_inputs, self.fast_residency_inputs = self.fast_residency_inputs, None
+        if fast_inputs is not None and workspace.cached_tokens_state is not None:
+            if workspace.cached_tokens_state.try_resolve(
+                resolve,
+                arguments,
+                resolved,
+                self.attention_block_stride,
+                self.attention_capacity,
+                workspace.errors,
+                *fast_inputs,
+            ):
+                return
         resolve(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -318,6 +337,8 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.attention_capacity,
         )
+        if workspace.cached_tokens_state is not None:
+            workspace.cached_tokens_state.sync_after_fallback(arguments)
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts

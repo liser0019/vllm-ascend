@@ -46,6 +46,7 @@ def packed_cache_row_capacity(cache: torch.Tensor) -> int:
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
     from vllm_ascend.hisparse.cache_ops import ResolverWorkspace
 
+    gather = getattr(runtime.index_group, "_ascend_gather_plan", False)
     return ResolverWorkspace(
         max_rows=runtime.max_swap_rows,
         hot_size=runtime.hot_buffer_stride,
@@ -53,7 +54,10 @@ def _allocate_resolver_workspace(runtime: HiSparseRuntime):
         device=runtime.device,
         max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
         overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
-        gather=getattr(runtime.index_group, "_ascend_gather_plan", False),
+        gather=gather,
+        cached_tokens_requests=runtime.max_num_reqs
+        if getattr(runtime.index_group, "_uses_cached_tokens", False) and not gather
+        else 0,
     )
 
 
@@ -231,6 +235,9 @@ class AscendHiSparseBackend(HiSparseBackend):
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
         if runtime is group.leader:
             workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
+            dgi = getattr(group, "device_global_indices", None)
+            if workspace.cached_tokens_state is not None and isinstance(dgi, torch.Tensor):
+                workspace.cached_tokens_state.bind_shared_dgi(dgi)
         else:
             leader_ops = group.leader.cache_ops
             if not isinstance(leader_ops, HiSparseNPUOps):
