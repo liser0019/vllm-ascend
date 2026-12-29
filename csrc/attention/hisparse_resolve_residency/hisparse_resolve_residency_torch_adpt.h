@@ -29,12 +29,6 @@ inline bool resolver_has_marker(const char* marker_name)
            marker.dli_fbase == query.dli_fbase && marker.dli_fbase == run.dli_fbase;
 }
 
-inline bool resolver_supports_plan()
-{
-    static const bool supported = resolver_has_marker("vllmAscendHisparsePlanV1");
-    return supported;
-}
-
 inline bool resolver_supports_unified_plan()
 {
     static const bool supported = resolver_has_marker("vllmAscendHisparseUnifiedV1");
@@ -82,7 +76,9 @@ inline void validate_resolver_scratch(int64_t hot, int64_t union_rows)
  * - num_requests == 0: legacy Hash path on A5 (keys 0/2) or arch22 Legacy/Coop
  *   (keys 0/1).
  * - num_requests > 0: A5 fused multi-core planning path (keys 3..8) using
- *   cached_tokens and CANN-managed workspace.
+ *   cached_tokens and CANN-managed workspace. Valid entries in output and
+ *   attention are compacted in place (non-overlap resolved is ignored), and
+ *   active requests must map to disjoint state indices.
  */
 template<bool kOverlap>
 inline void resolve_residency(
@@ -102,6 +98,7 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &seq_lens, const std::optional<at::Tensor> &slot_mapping,
     int64_t num_requests, int64_t hot_rows)
 {
+    TORCH_CHECK(logical.dim() == 2, "HiSparse logical indices must be 2-D");
     const int64_t topk = logical.size(1);
     // EXEC_NPU_CMD binds arguments to non-const lvalue references, so every
     // argument must be a named local instead of a temporary.
@@ -135,7 +132,6 @@ inline void resolve_residency(
     TORCH_CHECK(num_requests >= 0 && num_requests <= INT32_MAX,
                 "HiSparse num_requests must be a non-negative int32");
     if constexpr (kOverlap) {
-        TORCH_CHECK(resolver_supports_plan(), "Rebuild the HiSparse OPP to enable refill plans");
         const bool has_swap = swap_host_t.defined();
         TORCH_CHECK(has_swap == swap_device_t.defined() && has_swap == swap_counts_t.defined(),
                     "HiSparse overlap requires all three compact swap outputs together");

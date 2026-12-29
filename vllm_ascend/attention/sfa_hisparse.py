@@ -41,7 +41,7 @@ from vllm_ascend.hisparse.ascend_hisparse_cache_handle import (
 )
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import c8_storage_view
-from vllm_ascend.hisparse.cached_tokens import build_fast_residency_inputs, supports_fast_residency
+from vllm_ascend.hisparse.fast_residency import build_fast_residency_inputs, supports_fast_residency
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.hisparse.urma_group import (
     register_urma_index_layer,
@@ -294,12 +294,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             self._use_fast_residency = True
             # Bind before workspace profiling. Followers reuse the physical
             # mapping and descriptors managed by the group's leader.
-            runtime.index_group._uses_cached_tokens = True
-            logger.info_once(
-                "[HiSparse] Using unified A5 multi-core HisparseResolveResidency path for %s.",
-                "draft" if self._is_mtp_layer else "target",
-                scope="process",
-            )
+            runtime.index_group._ascend_fast_residency = True
         if self.topk % 128:
             raise ValueError("Ascend HiSparse SFA requires top-k to be divisible by 128")
         self.ascend_hisparse_cache_handle = None
@@ -900,10 +895,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             use_fast_residency = (
                 self._use_fast_residency
                 and cache.runtime.is_group_leader
-                and not getattr(self.index_group, "_ascend_gather_plan", False)
+                and not getattr(cache.runtime.index_group, "_ascend_gather_plan", False)
             )
-            if use_fast_residency:
-                cache.runtime.cache_ops.fast_residency_inputs = build_fast_residency_inputs(cache, metadata)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
@@ -911,6 +904,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             overlap_inputs = None
             resolve_and_wait = getattr(self.index_group, "_ascend_resolve_and_wait", resolve_direct)
             try:
+                if use_fast_residency:
+                    # Upstream HiSparseRuntime.resolve_residency does not carry decode query_start_loc /
+                    # seq_lens / slot_mapping, so stash them on cache_ops for this single call.
+                    cache.runtime.cache_ops.fast_residency_inputs = build_fast_residency_inputs(cache, metadata)
                 if overlap is not None and cache.runtime.is_group_leader:
                     if metadata.num_prefills:
                         valid_rows = metadata.query_start_loc[metadata.num_decodes : metadata.num_decodes + 1]

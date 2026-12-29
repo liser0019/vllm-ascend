@@ -125,7 +125,9 @@ ge::graphStatus TilePlan(gert::TilingContext* context,
                                  : (residentBlockSize != 0 && residentBlockSize != blockSize)),
                 OP_LOGE(name, "HiSparse fused plan requires matching positive int32 block sizes."),
                 return ge::GRAPH_FAILED);
-    OP_CHECK_IF(rows < requests || rows > INT32_MAX / topk || states < requests || states > INT32_MAX / capacity ||
+    const int64_t rowFactor =
+        std::max<int64_t>(topk + (byteMissMask == kRefillPlanMode ? kOverlapBitmapSuffix : 0), 8);
+    OP_CHECK_IF(rows < requests || rows > INT32_MAX / rowFactor || states < requests || states > INT32_MAX / capacity ||
                     logicalStride < topk || logicalStride > INT32_MAX || attentionStride < topk ||
                     attentionStride > INT32_MAX || sourceStride > INT32_MAX ||
                     (hasResident && residentStride > INT32_MAX) || hotTableStride > INT32_MAX,
@@ -235,7 +237,7 @@ ge::graphStatus TilePlan(gert::TilingContext* context,
 
     const uint32_t cores = ascendcPlatform.GetCoreNumAiv();
     const int64_t team = (requests * 4 <= static_cast<int64_t>(cores)) ? 4 : 2;
-    OP_CHECK_IF(cores < static_cast<uint32_t>(team) ||
+    OP_CHECK_IF(requests > INT32_MAX / team || cores < static_cast<uint32_t>(team) ||
                     platformUbBytes < kPlanTeamUbBytes + kResolverDcacheReserveBytes ||
                     context->SetLocalMemorySize(kPlanTeamUbBytes) != ge::GRAPH_SUCCESS ||
                     context->SetScheduleMode(1U) != ge::GRAPH_SUCCESS,

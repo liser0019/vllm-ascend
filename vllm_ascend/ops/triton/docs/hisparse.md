@@ -221,6 +221,30 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 | `base` | Input | First subpage in the current window | INT32 | Scalar |
 | `SHIFT` | Attribute | Number of low slot bits to remove to obtain a subpage ID | Integer | Scalar |
 
+### `sync_cached_tokens`
+
+Reconstructs the logical `cached_tokens` shadow table in place from updated
+`device_global_indices` (`dgi`) tags after a legacy fallback resolution step on
+Ascend 950. Invoked by `FastResidencyResolver.sync_after_fallback` in
+`vllm_ascend/hisparse/fast_residency.py` so subsequent unified multi-core steps
+retain Hot hits without invalidating the cache.
+
+| Parameter | Input/Output/Attribute | Description | Data type | Data format |
+| --- | --- | --- | --- | --- |
+| `dgi` | Input | Live Hot-cache Host-row tags updated by the legacy resolver | INT32 | Contiguous `[num_states, hot_size]` |
+| `cached_tokens` | Input/Output, in place | Reconstructed logical token IDs (`-1` for empty/unmapped tags) | INT32 | Contiguous `[num_states, hot_size]` |
+| `request_state_indices` | Input | Active request-to-state mapping | INT32 | Contiguous 1D `[>= requests]` |
+| `source_block_table` | Input | Per-request logical-page to Host-block table | INT32 | 2D `[>= requests, src_cols]`, dense columns |
+| `block_size` | Attribute (`PAGE_SIZE`) | Positive rows per Host page (compile-time constexpr) | Integer | Scalar |
+
+Empty request, page, state or Hot dimensions return immediately without
+launching. Tags below `block_size` (page 0 / negative sentinels) are treated as
+empty and written as `-1`. When duplicate valid entries appear in
+`request_state_indices`, only the last matching request updates that state row
+within a launch; existing `cached_tokens` entries whose page still matches `dgi`
+are kept without scanning `source_block_table`. Dynamic dimension/stride scalars
+use `do_not_specialize` and tensor pointers use `do_not_specialize_on_alignment`.
+
 ## Constraints
 
 - Inputs must satisfy the Python wrappers' device, shape, dtype, stride and

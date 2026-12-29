@@ -71,8 +71,8 @@ constexpr int Summary = Prefix + MaxWords;
 enum SummaryField { References = 8, Misses, InvalidSlot, RepeatedSlot, MissingPage, SummaryWords = 16 };
 constexpr int Bounds = Summary + SummaryWords + 2 * MaxWords;
 constexpr int BeginCol = Bounds, EndCol = BeginCol + 8, ValidColumns = EndCol + 8, RowOffset = ValidColumns + 8;
-constexpr int RowValid = RowOffset + 8, Written = RowValid + 8, RowCount = Written + 8;
-constexpr int HotPages = RowCount + 8;
+constexpr int RowValid = RowOffset + 8, Written = RowValid + 8;
+constexpr int HotPages = Written + 8;
 constexpr int MaxLocalHotPages = 256;
 constexpr int PageCache = MergedPairs;
 // Bit 15 flags stale LRU slots and producer token routes (supports up to 32K slots and 16K unique tokens).
@@ -111,7 +111,9 @@ static_assert(UniqueTokens + MaxCachedTokens <= TempHostPages32k);
 static_assert(MissBaseFast32k + MaxWords <= UniqueTokens);
 static_assert(StaleMaskFast32k + MaxLargeWords <= CachedHostPages);
 static_assert(Victims32k + MaxHotSlots / 2 <= PeerHit32k);
+static_assert(MissBaseSlow32k + MaxWords <= StaleMaskSlow32k);
 static_assert(StaleMaskSlow32k + MaxLargeWords <= AboveCutoff);
+static_assert((Summary & 7) == 0 && (CachedHostPages & 7) == 0 && (ScanTmp & 7) == 0 && (Peers & 7) == 0);
 static_assert((SummaryOutFast32k & 7) == 0 && (SummaryOutSlow32k & 7) == 0 && (Peers32k & 7) == 0);
 
 template <BlockMode Mode, bool LargeHot>
@@ -229,7 +231,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void scan_prefix_fallback(P
   }
 }
 
-__aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params params,
+__aicore__ inline bool merge_two_segment_rows(AscendC::TPipe& pipe, Params params,
                                               AscendC::LocalTensor<float> storage, LocalWords scratch, int rows,
                                               int topk) {
   auto memI32 = storage.ReinterpretCast<int32_t>();
@@ -293,21 +295,21 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
       int sp = vl;
       if (vl >= 64 && (vl & 7) == 0) {
         auto row64 = (__ubuf__ uint64_t*)rowPtr;
-        int nextRight = int(rowPtr[vl - 1] & (kCutoffBit - 1));
+        int nextRight = int(rowPtr[vl - 1]);
         for (int base = vl - 8; base >= vl - 64; base -= 8) {
           int b64 = base >> 1;
           uint64_t p3 = row64[b64 + 3];
           uint64_t p2 = row64[b64 + 2];
           uint64_t p1 = row64[b64 + 1];
           uint64_t p0 = row64[b64 + 0];
-          int v7 = int(p3 >> 32) & (kCutoffBit - 1);
-          int v6 = int(p3) & (kCutoffBit - 1);
-          int v5 = int(p2 >> 32) & (kCutoffBit - 1);
-          int v4 = int(p2) & (kCutoffBit - 1);
-          int v3 = int(p1 >> 32) & (kCutoffBit - 1);
-          int v2 = int(p1) & (kCutoffBit - 1);
-          int v1 = int(p0 >> 32) & (kCutoffBit - 1);
-          int v0 = int(p0) & (kCutoffBit - 1);
+          int v7 = int(p3 >> 32);
+          int v6 = int(p3);
+          int v5 = int(p2 >> 32);
+          int v4 = int(p2);
+          int v3 = int(p1 >> 32);
+          int v2 = int(p1);
+          int v1 = int(p0 >> 32);
+          int v0 = int(p0);
           if (base + 8 < vl && nextRight <= v7) { sp = base + 8; break; }
           if (v7 <= v6) { sp = base + 7; break; }
           if (v6 <= v5) { sp = base + 6; break; }
@@ -318,12 +320,12 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
           if (v1 <= v0) { sp = base + 1; break; }
           nextRight = v0;
         }
-        if (sp == vl && vl > 64 && nextRight <= (rowPtr[vl - 65] & (kCutoffBit - 1))) sp = vl - 64;
+        if (sp == vl && vl > 64 && nextRight <= rowPtr[vl - 65]) sp = vl - 64;
       } else if (vl > 1) {
         int stop = vl > 64 ? (vl - 64) : 1;
-        int prev = rowPtr[vl - 1] & (kCutoffBit - 1);
+        int prev = rowPtr[vl - 1];
         for (int c = vl - 1; c >= stop; --c) {
-          int left = rowPtr[c - 1] & (kCutoffBit - 1);
+          int left = rowPtr[c - 1];
           if (prev <= left) { sp = c; break; }
           prev = left;
         }
@@ -349,6 +351,19 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
       for (int r = 0; r < batchRows; ++r) {
         spArr[r] = scratch[ScanTmp + 4 * r + 1];
         if (spArr[r] < vlArr[r]) anyMerge = true;
+      }
+    }
+
+    // Validate unmasked raw segment endpoints before float-key encoding / MrgSort
+    // so tokens >= 2^29 (NaN/positive float wrap) or >= 2^30 (bit-30 aliasing) fail closed.
+    for (int r = 0; r < batchRows; ++r) {
+      const int vl = vlArr[r], sp = spArr[r];
+      if (vl > 0) {
+        LocalWords rowPtr = scratch + (batchStart + r) * kMaxTopK;
+        if (rowPtr[0] >= MaxLogicalToken || rowPtr[vl - 1] >= MaxLogicalToken ||
+            (sp > 0 && sp < vl && (rowPtr[sp - 1] >= MaxLogicalToken || rowPtr[sp] >= MaxLogicalToken))) {
+          return false;
+        }
       }
     }
 
@@ -503,6 +518,7 @@ __aicore__ inline void merge_two_segment_rows(AscendC::TPipe& pipe, Params param
       AscendC::PipeBarrier<PIPE_V>();
     }
   }
+  return true;
 }
 
 // Keep the uniform partition if the quartiles do not form four distinct ranges.
@@ -550,7 +566,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
   GlobalRows source = (GlobalRows)params[HostTable] + request * params[SourceStride];
   GlobalRows resident = (GlobalRows)params[ResidentTable] + state * params[ResidentStride];
   if (tid == 0) {
-    scratch[ScanTmp + 2] = writes ? ((GlobalRows)params[Lengths])[request] - rows : 0;
+    const int seqLen = writes ? ((GlobalRows)params[Lengths])[request] : 0;
+    scratch[ScanTmp + 2] = (writes && seqLen >= rows) ? (seqLen - rows) : MaxLogicalToken;
   }
   if (tid < rows) {
     int r = first + tid;
@@ -675,7 +692,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
         current = writes && token >= base;
         if (current) {
           const int delta = token - base;
-          physical = delta <= row ? scratch[Written + delta] : -1;
+          physical = unsigned(delta) <= unsigned(row) ? scratch[Written + delta] : -1;
         } else {
           const unsigned pg = geom.div(unsigned(token));
           const int remTok = geom.rem(token, pg);
@@ -711,7 +728,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       hostReferences += int(needsHost);
       if (useSortedMerge && c >= begin && c < end) {
         const int dst = mergeDstBase + 2 * c;
-        scratch[dst] = inShard ? kDescendingKeyBase - token : kDescendingKeyBase - low;
+        scratch[dst] = inShard ? kDescendingKeyBase - token : kDescendingKeyBase - high;
         scratch[dst + 1] = needsHost ? pos : -1;
       }
     }
@@ -729,7 +746,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
                                                      nullBlock, badResident, nHot);
       if (current) {
         int delta = token - base;
-        physical = delta <= row ? scratch[Written + delta] : -1;
+        physical = unsigned(delta) <= unsigned(row) ? scratch[Written + delta] : -1;
       } else if (hasOverlap && badResident) {
         __trap();
       }
@@ -755,7 +772,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       hostReferences += int(needsHost);
       if (useSortedMerge && c >= begin && c < end) {
         int dst = mergeDstBase + 2 * c;
-        scratch[dst] = inShard ? kDescendingKeyBase - token : kDescendingKeyBase - low;
+        scratch[dst] = inShard ? kDescendingKeyBase - token : kDescendingKeyBase - high;
         scratch[dst + 1] = needsHost ? pos : -1;
       }
     }
@@ -1038,7 +1055,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void match_cached_tokens(Pa
   const bool retained =
       params[RowLimit] - params[FirstRow] <= MaxRowsWithHostPages && params[SourceCols] <= MaxRetainedPages;
   LocalWords cached = scratch + (retained ? RetainedPages : (compact ? Snapshot : MergedPairs));
-  const int cacheLimit = compact ? 8192 : (useSortedMerge ? 8192 : 0);
+  const int cacheLimit = retained ? MaxRetainedPages : (compact || useSortedMerge ? 8192 : 0);
   if (!retained && cacheLimit && params[SourceCols] <= cacheLimit) {
     for (int i = tid; i < params[SourceCols]; i += kThreads) cached[i] = source[i];
   }
@@ -1085,6 +1102,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void match_cached_tokens(Pa
 constexpr int FastTokenOwnerOff = MergeScratch + 4096;
 constexpr int UbCachedTokensOff = Snapshot;          // 32768..40960 (32 KB)
 constexpr int UbHostRowsOff = Snapshot + 8192;       // 40960..49152 (32 KB)
+static_assert(FastTokenOwnerOff + MaxCachedTokens <= CachedHostPages);
 static_assert(UbHostRowsOff + 8192 <= AboveCutoff);
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void index_sorted_fast(Params params, LocalWords scratch) {
@@ -1704,6 +1722,7 @@ __simt_callee__ inline void emit_commit_outputs(const BlockGeom<Mode>& geom, Par
       for (int w = 0; w < warps; ++w) mask |= refillMask[((tid >> 1) * warps + w) * 2 + (tid & 1)];
       asc_stcg(out + kRefillMaskWords * rank + (tid & 1), int32_t(mask));
     }
+    asc_threadfence();
   }
 }
 
@@ -2060,6 +2079,18 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void commit_refills_32k(Par
                                   hostRows, cachedTokens, hasSwaps, src, dst);
 }
 
+__simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void report_request_error(Params params) {
+  if (params[RefillPlan]) __trap();
+  if (params[CoreRank] == 0 && params[Errors]) {
+    const int first = int(params[FirstRow]);
+    const int end = int(params[RowLimit]);
+    const int count = (end - first) * 8;
+    for (int i = threadIdx.x; i < count; i += kThreads) {
+      ((GlobalRows)params[Errors])[first * 8 + i] = i == 0 ? -1 : 0;
+    }
+  }
+}
+
 __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void clear_inactive(Params params, int request) {
   const int rank = params[CoreRank], teamSize = params[CoresPerRequest];
   const int rows = params[Rows];
@@ -2076,6 +2107,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void clear_inactive(Params 
   for (int r = from + request * teamSize + rank; r < rows; r += int(params[Requests]) * teamSize) {
     clear_rows(params, r, r + 1, true);
   }
+  if (params[RefillPlan]) asc_threadfence();
 }
 
 // Merge matching words from two or four cores. The attention kernel reads
@@ -2128,6 +2160,7 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
   auto mem = storage.ReinterpretCast<int32_t>();
   // Unassigned teams join the barrier without reading request data.
   const bool active = request < int(params[Requests]);
+  bool tooManyRows = false;
   if (active) {
     fence<AscendC::HardEvent::V_MTE2>(pipe);
     if (params[ValidRows]) stage_pages(mem[ScanTmp], (GlobalRows)params[ValidRows], 1);
@@ -2142,14 +2175,17 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
     const int end = validRows < rawEnd ? validRows : rawEnd;
     const int state = scratch[ScanTmp + 16];
     constexpr int maxRows = MergeScratch / kMaxTopK;
+    const bool activeReq = first >= 0 && first < end && unsigned(state) < params[NumStates];
+    tooManyRows = activeReq && end - first > maxRows;
     params[ActiveRows] = validRows;
     params[FirstRow] = first;
     params[RowLimit] = end;
-    params[StateIndex] = first >= 0 && first < end && end - first <= maxRows && unsigned(state) < params[NumStates]
-                             ? uint64_t(state)
-                             : uint64_t(-1);
+    params[StateIndex] = activeReq ? (tooManyRows ? uint64_t(-2) : uint64_t(state)) : uint64_t(-1);
   }
   fence<AscendC::HardEvent::S_V>(pipe);
+  if (tooManyRows) {
+    asc_vf_call<report_request_error>(dim3(kThreads), params);
+  }
   const bool valid = active && int(params[StateIndex]) >= 0;
   bool requestOk = false;
   const int words = int(params[SummaryStride]);
@@ -2198,21 +2234,27 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
       fence<AscendC::HardEvent::S_V>(pipe);
       AscendC::PipeBarrier<PIPE_V>();
     }
-    merge_two_segment_rows(pipe, params, storage, scratch, rows, topk);
+    const bool tokensOk = merge_two_segment_rows(pipe, params, storage, scratch, rows, topk);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(evTables);
     pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(evTables);
-    if (!retainBoth) {
-      fence<AscendC::HardEvent::V_MTE2>(pipe);
-      if (!retainHost && params[SourceCols] <= 8192)
-        stage_pages(mem[pages], (GlobalRows)params[HostTable] + request * params[SourceStride], params[SourceCols]);
-      if (params[ResidentCols] > 0 && params[ResidentCols] <= 8192)
-        stage_pages(mem[pages + 8192], (GlobalRows)params[ResidentTable] + params[StateIndex] * params[ResidentStride],
-                    params[ResidentCols]);
-      fence<AscendC::HardEvent::MTE2_V>(pipe);
+    if (!tokensOk) {
+      params[StateIndex] = uint64_t(-2);
+      fence<AscendC::HardEvent::S_V>(pipe);
+      asc_vf_call<report_request_error>(dim3(kThreads), params);
+    } else {
+      if (!retainBoth) {
+        fence<AscendC::HardEvent::V_MTE2>(pipe);
+        if (!retainHost && params[SourceCols] <= 8192)
+          stage_pages(mem[pages], (GlobalRows)params[HostTable] + request * params[SourceStride], params[SourceCols]);
+        if (params[ResidentCols] > 0 && params[ResidentCols] <= 8192)
+          stage_pages(mem[pages + 8192], (GlobalRows)params[ResidentTable] + params[StateIndex] * params[ResidentStride],
+                      params[ResidentCols]);
+        fence<AscendC::HardEvent::MTE2_V>(pipe);
+      }
+      asc_vf_call<map_selected_rows<Mode>>(dim3(kThreads), params, scratch, request);
+      fence<AscendC::HardEvent::V_S>(pipe);
+      requestOk = int(params[StateIndex]) >= 0;
     }
-    asc_vf_call<map_selected_rows<Mode>>(dim3(kThreads), params, scratch, request);
-    fence<AscendC::HardEvent::V_S>(pipe);
-    requestOk = int(params[StateIndex]) >= 0;
     if (requestOk) {
       if (rows > 1 && params[UseSortedMerge]) merge_sorted_rows(storage, scratch, rows);
       const int cap = int(params[Capacity]);

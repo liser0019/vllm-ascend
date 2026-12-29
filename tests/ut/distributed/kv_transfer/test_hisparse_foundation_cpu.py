@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU boundary checks using the installed Core and Ascend implementations."""
 
+import gc
 import math
 import mmap
 import sys
@@ -1569,3 +1570,219 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     scatter_indices = torch.stack((slots // spec.block_size, slots % spec.block_size), dim=-1)
     writer.write_cache(values, scales, slots, scatter_indices)
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("reader_first", [False, True], ids=["owner-first", "reader-first"])
+def test_fast_residency_kv_sharing_shares_cached_tokens_without_tensor_attr(monkeypatch, reader_first):
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
+
+    native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
+    monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
+    device = torch.device("cpu")
+    max_num_reqs, max_rows, hot_size, union_rows = 4, 8, 64, 32
+    shared_dgi = torch.full((max_num_reqs, hot_size), -1, dtype=torch.int32, device=device)
+
+    def _make_runtime(dgi):
+        group = NS(
+            copy_stream=NS(device=device),
+            followers=[],
+            shared_topk=NS(device_topk_rows=torch.empty((max_rows, union_rows), dtype=torch.int32, device=device)),
+            _ascend_fast_residency=True,
+            device_global_indices=dgi,
+        )
+        runtime = NS(
+            index_group=group,
+            max_num_reqs=max_num_reqs,
+            max_swap_rows=max_rows,
+            hot_buffer_stride=hot_size,
+            max_union_rows=union_rows,
+            device=device,
+            kv_dtype=torch.bfloat16,
+            registered_host_pool=NS(_hisparse_registration=object()),
+        )
+        group.leader = runtime
+        return runtime
+
+    # Path 1: profiled prepare_hisparse_workspaces with kv_sharing_target_layer_name
+    reset_workspace_manager()
+    try:
+        init_workspace_manager(device)
+        owner_rt = _make_runtime(shared_dgi)
+        reader_rt = _make_runtime(shared_dgi)
+        owner_layer = NS(hisparse_cache=NS(runtime=owner_rt), kv_sharing_target_layer_name=None)
+        reader_layer = NS(hisparse_cache=NS(runtime=reader_rt), kv_sharing_target_layer_name="layer.0")
+        layers = (
+            {"layer.32": reader_layer, "layer.0": owner_layer}
+            if reader_first
+            else {"layer.0": owner_layer, "layer.32": reader_layer}
+        )
+        prepare_hisparse_workspaces(layers)
+        owner_ws = owner_rt.index_group._ascend_profiled_resolver
+        reader_ws = reader_rt.index_group._ascend_profiled_resolver
+        assert owner_ws is not reader_ws
+        assert owner_ws.fast_residency_resolver is not None
+        assert reader_ws.fast_residency_resolver is not None
+        shared_ct = owner_ws.fast_residency_resolver.cached_tokens
+        assert reader_ws.fast_residency_resolver.cached_tokens is shared_ct
+        assert owner_rt.index_group._ascend_cached_tokens is shared_ct
+        assert reader_rt.index_group._ascend_cached_tokens is shared_ct
+        assert not hasattr(shared_dgi, "_ascend_cached_tokens")
+
+        backend = AscendHiSparseBackend()
+        owner_ops = backend.create_cache_ops(owner_rt)
+        reader_ops = backend.create_cache_ops(reader_rt)
+        assert owner_ops.workspace.fast_residency_resolver.cached_tokens is shared_ct
+        assert reader_ops.workspace.fast_residency_resolver.cached_tokens is shared_ct
+        assert not hasattr(shared_dgi, "_ascend_cached_tokens")
+
+        # Asymmetric KV-sharing: if owner uses gather_plan (no fast resolver), reader must not diverge.
+        asym_dgi = torch.full((max_num_reqs, hot_size), -1, dtype=torch.int32, device=device)
+        asym_owner_rt = _make_runtime(asym_dgi)
+        asym_owner_rt.index_group._ascend_gather_plan = True
+        asym_reader_rt = _make_runtime(asym_dgi)
+        asym_layers = {
+            "layer.0": NS(hisparse_cache=NS(runtime=asym_owner_rt), kv_sharing_target_layer_name=None),
+            "layer.1": NS(hisparse_cache=NS(runtime=asym_reader_rt), kv_sharing_target_layer_name="layer.0"),
+        }
+        prepare_hisparse_workspaces(asym_layers)
+        assert asym_owner_rt.index_group._ascend_profiled_resolver.fast_residency_resolver is None
+        assert asym_reader_rt.index_group._ascend_profiled_resolver.fast_residency_resolver is None
+        assert asym_reader_rt.index_group._ascend_fast_residency is False
+    finally:
+        reset_workspace_manager()
+
+    # Path 2: direct create_cache_ops bypassing prepare_hisparse_workspaces via weakref registry
+    backend = AscendHiSparseBackend()
+    direct_dgi = torch.full((max_num_reqs, hot_size), -1, dtype=torch.int32, device=device)
+    direct_dgi_id = id(direct_dgi)
+    owner_rt2 = _make_runtime(direct_dgi)
+    reader_rt2 = _make_runtime(direct_dgi)
+    owner_ops2 = backend.create_cache_ops(owner_rt2)
+    reader_ops2 = backend.create_cache_ops(reader_rt2)
+    ct2 = owner_ops2.workspace.fast_residency_resolver.cached_tokens
+    assert reader_ops2.workspace.fast_residency_resolver.cached_tokens is ct2
+    assert owner_rt2.index_group._ascend_cached_tokens is ct2
+    assert reader_rt2.index_group._ascend_cached_tokens is ct2
+    assert not hasattr(direct_dgi, "_ascend_cached_tokens")
+    assert direct_dgi_id in backend._dgi_cached_tokens
+
+    # Rebinding a group to a distinct dgi of the same shape must not alias the previous cached_tokens.
+    rebind_dgi = torch.full((max_num_reqs, hot_size), -1, dtype=torch.int32, device=device)
+    owner_rt2.index_group.device_global_indices = rebind_dgi
+    rebound_ops = backend.create_cache_ops(owner_rt2)
+    assert rebound_ops.workspace.fast_residency_resolver.cached_tokens is not ct2
+
+    del owner_rt2, reader_rt2, owner_ops2, reader_ops2, rebound_ops, direct_dgi, rebind_dgi
+    gc.collect()
+    assert direct_dgi_id not in backend._dgi_cached_tokens
+
+
+def test_fast_residency_can_resolve_and_supports_guards(monkeypatch):
+    from vllm_ascend.hisparse.fast_residency import (
+        HOST_PLAN_BITMAP_WORDS,
+        FastResidencyResolver,
+        supports_fast_residency,
+    )
+
+    # supports_fast_residency checks kernel hard limits without redundant block_size checks.
+    monkeypatch.setattr("vllm_ascend.device.device_config.is_950", lambda: True)
+    rt = NS(hot_buffer_stride=4096, max_union_rows=4096)
+    cfg = NS(model_config=NS(max_model_len=1 << 20), speculative_config=None)
+    assert supports_fast_residency(rt, cfg, 2048) is True
+    assert supports_fast_residency(rt, cfg, 2049) is False
+    over_len_cfg = NS(model_config=NS(max_model_len=(1 << 20) + 1), speculative_config=None)
+    assert supports_fast_residency(rt, over_len_cfg, 2048) is False
+
+    dev = torch.device("cpu")
+    states, cap, rows, topk, block = 2, 16, 4, 8, 4
+    resolver = FastResidencyResolver(states, cap, dev)
+    base_args = {
+        "global_indices": torch.zeros((rows, topk), dtype=torch.int32, device=dev),
+        "device_global_indices": torch.full((states, cap), -1, dtype=torch.int32, device=dev),
+        "lru_slots": torch.arange(cap, dtype=torch.int16, device=dev).expand(states, cap).contiguous(),
+        "hot_cache": torch.empty((16, block, 8), dtype=torch.uint8, device=dev),
+        "host_cache": torch.empty((64, 8), dtype=torch.uint8),
+        "hot_block_table": torch.zeros((states, cap // block), dtype=torch.int32, device=dev),
+        "source_block_table": torch.ones((states, 8), dtype=torch.int32, device=dev),
+        "source_block_size": block,
+        "resident_block_table": torch.zeros((states, 8), dtype=torch.int32, device=dev),
+        "resident_block_size": block,
+        "resident_null_block": 0,
+        "request_ids": torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=dev),
+        "request_state_indices": torch.arange(states, dtype=torch.int32, device=dev),
+        "num_valid_rows": None,
+        "hot_indices": torch.empty((rows, topk), dtype=torch.int32, device=dev),
+        "attention_indices": torch.empty((rows, topk), dtype=torch.int32, device=dev),
+        "attention_block_stride": block,
+        "valid_counts": torch.empty((rows,), dtype=torch.int32, device=dev),
+        "swap_host_physical_rows": None,
+        "swap_device_physical_rows": None,
+        "swap_counts": None,
+        "miss_mask": None,
+        "stats": None,
+        "max_union_rows": cap,
+        "overlap_plan": None,
+    }
+    starts = torch.tensor([0, 2, 4], dtype=torch.int32, device=dev)
+    seq_lens = torch.tensor([16, 16], dtype=torch.int32, device=dev)
+    slots = torch.arange(rows, dtype=torch.int64, device=dev)
+
+    assert resolver.can_resolve(base_args, starts, seq_lens, slots) is True
+    # Leading/middle empty requests with num_requests > rows must fall back instead of truncating.
+    one_row_args = {
+        **base_args,
+        "global_indices": base_args["global_indices"][:1],
+        "hot_indices": base_args["hot_indices"][:1],
+        "attention_indices": base_args["attention_indices"][:1],
+        "valid_counts": base_args["valid_counts"][:1],
+        "request_ids": torch.tensor([1], dtype=torch.int32, device=dev),
+    }
+    leading_empty_starts = torch.tensor([0, 0, 1], dtype=torch.int32, device=dev)
+    assert resolver.can_resolve(one_row_args, leading_empty_starts, None, None) is False
+    # resident_table=None ignores resident_block_size.
+    no_res = {**base_args, "resident_block_table": None, "resident_block_size": 999}
+    assert resolver.can_resolve(no_res, starts, None, None) is True
+    # Overlap bitmap plan accepted; gather-plan width rejected cleanly.
+    bm_plan = {**base_args, "overlap_plan": torch.empty((rows, topk + HOST_PLAN_BITMAP_WORDS), dtype=torch.int32)}
+    assert resolver.can_resolve(bm_plan, starts, None, None, attention_capacity=16 * block) is True
+    gather_width = topk + HOST_PLAN_BITMAP_WORDS + 2 * topk + 1
+    gather_plan = {**base_args, "overlap_plan": torch.empty((rows, gather_width), dtype=torch.int32)}
+    assert resolver.can_resolve(gather_plan, starts, None, None, attention_capacity=16 * block) is False
+    # Fast-path-specific rejections.
+    miss_args = {**base_args, "miss_mask": torch.zeros((rows, topk), dtype=torch.uint8)}
+    assert resolver.can_resolve(miss_args, starts, None, None) is False
+    assert resolver.can_resolve({**base_args, "source_block_size": block * 2}, starts, None, None) is False
+    assert resolver.can_resolve({**base_args, "resident_block_size": block * 2}, starts, None, None) is False
+    assert resolver.can_resolve({**base_args, "max_union_rows": topk - 1}, starts, None, None) is False
+    assert resolver.can_resolve({**base_args, "source_block_table": None}, starts, None, None) is False
+    assert resolver.can_resolve(base_args, starts, seq_lens, None) is False
+    assert resolver.can_resolve(base_args, starts[::2], None, None) is False
+    assert resolver.can_resolve(base_args, starts, None, None, attention_capacity=16 * block - 1) is False
+    # try_resolve dispatches with exact unified trailing args without mutating dgi attributes.
+    captured = []
+    ok = resolver.try_resolve(
+        lambda *a: captured.append(a),
+        base_args,
+        torch.empty((rows, topk), dtype=torch.int32, device=dev),
+        None,
+        0,
+        torch.zeros((rows, 8), dtype=torch.int32, device=dev),
+        starts,
+        seq_lens,
+        slots,
+    )
+    assert ok is True and len(captured) == 1
+    tail = captured[0][-6:]
+    assert tail[0] is resolver.cached_tokens and tail[1] is starts
+    assert tail[2] is seq_lens and tail[3] is slots
+    assert tail[4] == states and tail[5] == 16 * block
+    assert not hasattr(base_args["device_global_indices"], "_ascend_cached_tokens")
+    # sync_after_fallback invalidates cached_tokens when legacy callers omit states or source.
+    resolver.cached_tokens.fill_(7)
+    resolver.sync_after_fallback({**base_args, "request_state_indices": None})
+    assert torch.all(resolver.cached_tokens == -1)
+    resolver.cached_tokens.fill_(9)
+    resolver.sync_after_fallback({**base_args, "source_block_table": None})
+    assert torch.all(resolver.cached_tokens == -1)

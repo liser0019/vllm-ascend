@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib
+import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+    from vllm_ascend.hisparse.fast_residency import FastResidencyResolver
     from vllm_ascend.hisparse.host_pool import MappedHostTensor
 
 
@@ -43,21 +45,69 @@ def packed_cache_row_capacity(cache: torch.Tensor) -> int:
     return (cache.size(0) - 1) * block_stride + cache.size(1)
 
 
+def _drop_dgi_cached_tokens(
+    registry: dict[int, tuple[weakref.ref[torch.Tensor], torch.Tensor]],
+    key: int,
+    expected_ref: weakref.ref[torch.Tensor],
+) -> None:
+    current = registry.get(key)
+    if current is not None and current[0] is expected_ref:
+        registry.pop(key, None)
+
+
+def _resolve_kv_sharing_owner_group(
+    layer: Any,
+    forward_context: dict[str, Any],
+) -> HiSparseIndexGroup | None:
+    """Return the ultimate KV-sharing owner's HiSparse index group if ``layer`` shares KV."""
+    seen: set[str] = set()
+    cur = layer
+    owner_group = None
+    while True:
+        target_name = getattr(cur, "kv_sharing_target_layer_name", None)
+        if not target_name or target_name in seen:
+            break
+        seen.add(target_name)
+        target_layer = forward_context.get(target_name)
+        if target_layer is None:
+            break
+        target_cache = getattr(target_layer, "hisparse_cache", None)
+        if target_cache is not None:
+            owner_group = target_cache.runtime.index_group
+        cur = target_layer
+    return owner_group
+
+
 def _allocate_resolver_workspace(runtime: HiSparseRuntime):
     from vllm_ascend.hisparse.cache_ops import ResolverWorkspace
 
-    gather = getattr(runtime.index_group, "_ascend_gather_plan", False)
+    group = runtime.index_group
+    gather = getattr(group, "_ascend_gather_plan", False)
+    use_fast = getattr(group, "_ascend_fast_residency", False) and not gather
+    if use_fast:
+        logger.info_once(
+            "[HiSparse] Using unified A5 multi-core HisparseResolveResidency path.",
+            scope="process",
+        )
+    candidate = getattr(group, "_ascend_cached_tokens", None) if use_fast else None
+    shared = (
+        candidate
+        if isinstance(candidate, torch.Tensor)
+        and candidate.ndim == 2
+        and candidate.size(1) == runtime.hot_buffer_stride
+        and candidate.device == runtime.device
+        else None
+    )
     return ResolverWorkspace(
         max_rows=runtime.max_swap_rows,
         hot_size=runtime.hot_buffer_stride,
         max_union_rows=runtime.max_union_rows,
         device=runtime.device,
-        max_topk=runtime.index_group.shared_topk.device_topk_rows.shape[1],
+        max_topk=group.shared_topk.device_topk_rows.shape[1],
         overlap=getattr(runtime, "_ascend_c8_cache", None) is not None,
         gather=gather,
-        cached_tokens_requests=runtime.max_num_reqs
-        if getattr(runtime.index_group, "_uses_cached_tokens", False) and not gather
-        else 0,
+        cached_tokens_requests=runtime.max_num_reqs if use_fast and shared is None else 0,
+        cached_tokens=shared,
     )
 
 
@@ -103,10 +153,30 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
 
     prefetch_groups: dict[torch.device, list[HiSparseIndexGroup]] = {}
     leaders = []
-    for layer in forward_context.values():
-        cache = getattr(layer, "hisparse_cache", None)
-        if cache is None:
-            continue
+    hisparse_layers = [
+        layer for layer in forward_context.values() if getattr(layer, "hisparse_cache", None) is not None
+    ]
+    group_kv_owner: dict[int, HiSparseIndexGroup] = {}
+    for layer in hisparse_layers:
+        runtime = layer.hisparse_cache.runtime
+        group = runtime.index_group
+        owner_group = _resolve_kv_sharing_owner_group(layer, forward_context)
+        if (
+            owner_group is not None
+            and owner_group is not group
+            and (id(group) not in group_kv_owner or runtime is group.leader)
+        ):
+            group_kv_owner[id(group)] = owner_group
+    # Prepare owner groups before KV-sharing reader groups so readers reuse the
+    # owner's cached_tokens tensor without allocating duplicate profiled buffers.
+    hisparse_layers.sort(
+        key=lambda layer: (
+            id(layer.hisparse_cache.runtime.index_group) in group_kv_owner,
+            layer.hisparse_cache.runtime is not layer.hisparse_cache.runtime.index_group.leader,
+        )
+    )
+    for layer in hisparse_layers:
+        cache = layer.hisparse_cache
         runtime = cache.runtime
         group = runtime.index_group
         if runtime is group.leader:
@@ -122,6 +192,24 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
                 prefetch_groups.setdefault(runtime.device, []).append(group)
         workspace = getattr(group, "_ascend_profiled_resolver", None)
         if workspace is None:
+            owner_group = group_kv_owner.get(id(group))
+            if owner_group is not None:
+                owner_ws = getattr(owner_group, "_ascend_profiled_resolver", None)
+                if owner_ws is not None and getattr(owner_ws, "fast_residency_resolver", None) is None:
+                    # Owner mutates shared dgi without fast_residency_resolver; disable on reader to avoid desync.
+                    group._ascend_fast_residency = False
+                elif (
+                    getattr(group, "_ascend_fast_residency", False)
+                    and not getattr(group, "_ascend_gather_plan", False)
+                    and getattr(group, "_ascend_cached_tokens", None) is None
+                ):
+                    owner_cached = getattr(owner_group, "_ascend_cached_tokens", None)
+                    if (
+                        isinstance(owner_cached, torch.Tensor)
+                        and owner_cached.shape == (runtime.max_num_reqs, runtime.hot_buffer_stride)
+                        and owner_cached.device == runtime.device
+                    ):
+                        group._ascend_cached_tokens = owner_cached
             # Identity, not shape, separates groups. The manager key does not
             # retain the runtime or any Host-pool/Graph owner.
             key = ("ascend_hisparse_resolver", object())
@@ -129,6 +217,9 @@ def prepare_hisparse_workspaces(forward_context: dict[str, Any], *, vllm_config:
                 key, lambda runtime=runtime: _allocate_resolver_workspace(runtime)
             )
             group._ascend_profiled_resolver = workspace
+            resolver = getattr(workspace, "fast_residency_resolver", None)
+            if resolver is not None:
+                group._ascend_cached_tokens = resolver.cached_tokens
         if not hasattr(runtime, "_ascend_profiled_cache_ops"):
             runtime._ascend_profiled_cache_ops = workspace, _allocate_attention_lengths(runtime)
 
@@ -183,6 +274,43 @@ class AscendHiSparseBackend(HiSparseBackend):
         self._dma_restore: ContextVar[tuple[bool, MappedHostTensor | None]] = ContextVar(
             "hisparse_dma_restore", default=(False, None)
         )
+        # Identity-keyed weakref registry mapping a live device_global_indices
+        # tensor to its shared cached_tokens table without mutating Tensor attrs.
+        self._dgi_cached_tokens: dict[int, tuple[weakref.ref[torch.Tensor], torch.Tensor]] = {}
+
+    def _lookup_dgi_cached_tokens(self, dgi: Any) -> torch.Tensor | None:
+        if not isinstance(dgi, torch.Tensor):
+            return None
+        entry = self._dgi_cached_tokens.get(id(dgi))
+        if entry is None:
+            return None
+        ref, shared = entry
+        if ref() is dgi and shared.shape == dgi.shape and shared.device == dgi.device:
+            return shared
+        return None
+
+    def _bind_shared_cached_tokens(
+        self,
+        dgi: torch.Tensor,
+        resolver: FastResidencyResolver,
+        group: HiSparseIndexGroup,
+    ) -> None:
+        shared = self._lookup_dgi_cached_tokens(dgi)
+        if shared is not None:
+            resolver.bind_cached_tokens(shared)
+            group._ascend_cached_tokens = shared
+            return
+        cached = resolver.cached_tokens
+        if cached.shape != dgi.shape or cached.device != dgi.device:
+            if dgi.device.type == "npu" and self.is_current_stream_capturing():
+                return
+            cached = torch.full(dgi.shape, -1, dtype=torch.int32, device=dgi.device)
+            resolver.bind_cached_tokens(cached)
+        dgi_id = id(dgi)
+        ref = weakref.ref(dgi)
+        self._dgi_cached_tokens[dgi_id] = (ref, cached)
+        group._ascend_cached_tokens = cached
+        weakref.finalize(dgi, _drop_dgi_cached_tokens, self._dgi_cached_tokens, dgi_id, ref)
 
     @contextmanager
     def host_to_device_dma(self, mapping: MappedHostTensor | None = None):
@@ -234,10 +362,18 @@ class AscendHiSparseBackend(HiSparseBackend):
         group = runtime.index_group
         prepared = getattr(runtime, "_ascend_profiled_cache_ops", None)
         if runtime is group.leader:
-            workspace = prepared[0] if prepared is not None else _allocate_resolver_workspace(runtime)
             dgi = getattr(group, "device_global_indices", None)
-            if workspace is not None and workspace.cached_tokens_state is not None and isinstance(dgi, torch.Tensor):
-                workspace.cached_tokens_state.bind_shared_dgi(dgi)
+            if prepared is not None:
+                workspace = prepared[0]
+            else:
+                group._ascend_cached_tokens = self._lookup_dgi_cached_tokens(dgi)
+                workspace = _allocate_resolver_workspace(runtime)
+            resolver = getattr(workspace, "fast_residency_resolver", None)
+            if resolver is not None:
+                if isinstance(dgi, torch.Tensor) and dgi.ndim == 2:
+                    self._bind_shared_cached_tokens(dgi, resolver, group)
+                else:
+                    group._ascend_cached_tokens = resolver.cached_tokens
         else:
             leader_ops = group.leader.cache_ops
             if not isinstance(leader_ops, HiSparseNPUOps):

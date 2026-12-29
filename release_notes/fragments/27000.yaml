@@ -2,10 +2,9 @@ pr: 27000
 entries:
   - category: performance
     text: >-
-      HiSparse decode on Ascend 950 (A5) now uses a unified multi-core
-      `HisparseResolveResidency` fast path automatically for paged KV caches
-      (arbitrary `block_size`, `Top-K <= 2048`, and up to 32K Hot slots). On
-      8 × Ascend 950 GLM-5.2 125K decode with MTP3, steady-state per-NPU
-      throughput increased by 2.8%–4.8% and time per output token decreased by
-      2.8%–4.6% across batch sizes 2–8 per NPU with no configuration changes.
+      HiSparse speeds up KV cache management during decode on Ascend 950. In a
+      disaggregated GLM-5.2 decode benchmark on 8x Ascend 950 NPUs with MTP3,
+      125K input tokens, 1,024 output tokens, and batches of 2-8 per NPU,
+      steady-state throughput per NPU rose 2.8%-4.8% and time per output token
+      fell 2.8%-4.6%.
     hardware: [A5]
