@@ -1683,6 +1683,7 @@ def test_fast_residency_can_resolve_and_supports_guards(monkeypatch):
     from vllm_ascend.hisparse.fast_residency import (
         HOST_PLAN_BITMAP_WORDS,
         FastResidencyResolver,
+        build_fast_residency_inputs,
         supports_fast_residency,
     )
 
@@ -1694,8 +1695,25 @@ def test_fast_residency_can_resolve_and_supports_guards(monkeypatch):
     assert supports_fast_residency(rt, cfg, 2049) is False
     over_len_cfg = NS(model_config=NS(max_model_len=(1 << 20) + 1), speculative_config=None)
     assert supports_fast_residency(rt, over_len_cfg, 2048) is False
+    for num_spec, extra_slots, expected in ((7, 0, True), (8, 0, False), (7, 1, False)):
+        spec_cfg = NS(
+            model_config=NS(max_model_len=131072),
+            speculative_config=NS(num_speculative_tokens=num_spec, max_num_new_slots_for_drafting=extra_slots),
+        )
+        assert supports_fast_residency(rt, spec_cfg, 2048) is expected
 
     dev = torch.device("cpu")
+    # build_fast_residency_inputs disables write slots under PCP or non-zero microbatch offsets.
+    s_in = torch.tensor([0, 2, 4], dtype=torch.int32, device=dev)
+    sl_in = torch.tensor([256, 256], dtype=torch.int32, device=dev)
+    sm_in = torch.arange(4, dtype=torch.int32, device=dev)
+    meta_pcp = NS(
+        num_prefills=0, num_decodes=2, num_decode_tokens=4, query_start_loc=s_in, seq_lens=sl_in, pcp_partitioned=True
+    )
+    assert build_fast_residency_inputs(NS(slot_mapping=sm_in), meta_pcp) == (s_in, None, None)
+    meta_pure = NS(num_prefills=0, num_decodes=2, num_decode_tokens=4, query_start_loc=s_in, seq_lens=sl_in)
+    ubatch_cache = NS(slot_mapping=sm_in, forward=NS(request_offset=1, token_offset=2))
+    assert build_fast_residency_inputs(ubatch_cache, meta_pure) == (s_in, None, None)
     states, cap, rows, topk, block = 2, 16, 4, 8, 4
     resolver = FastResidencyResolver(states, cap, dev)
     base_args = {
