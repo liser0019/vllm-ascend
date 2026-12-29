@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU boundary checks using the installed Core and Ascend implementations."""
 
-import gc
 import math
 import mmap
 import sys
@@ -1572,8 +1571,11 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("reader_first", [False, True], ids=["owner-first", "reader-first"])
-def test_fast_residency_kv_sharing_shares_cached_tokens_without_tensor_attr(monkeypatch, reader_first):
+@pytest.mark.parametrize(
+    "profile_order", [None, "owner-first", "reader-first"], ids=["unprofiled", "owner-first", "reader-first"]
+)
+@pytest.mark.parametrize("gather_owner", [False, True], ids=["fast", "gather"])
+def test_fast_residency_kv_sharing_follows_owner(monkeypatch, profile_order, gather_owner):
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
     from vllm_ascend.hisparse.backend import prepare_hisparse_workspaces
@@ -1605,78 +1607,54 @@ def test_fast_residency_kv_sharing_shares_cached_tokens_without_tensor_attr(monk
         group.leader = runtime
         return runtime
 
-    # Path 1: profiled prepare_hisparse_workspaces with kv_sharing_target_layer_name
+    owner = _make_runtime(shared_dgi)
+    owner.index_group._ascend_gather_plan = gather_owner
+    reader = _make_runtime(torch.empty_like(shared_dgi))
+    layers = {
+        "layer.0": NS(hisparse_cache=NS(runtime=owner)),
+        "layer.32": NS(hisparse_cache=NS(runtime=reader), kv_sharing_target_layer_name="layer.0"),
+    }
+    if profile_order == "reader-first":
+        layers = dict(reversed(layers.items()))
+
+    backend = AscendHiSparseBackend()
+    config = NS(kv_cache_tensors=[], kv_cache_groups=[])
+
+    def bind(dgi):
+        backend.prepare_kv_cache_views(config, {}, layers)
+        # Core aliases the hot slot map before binding host caches, owner first.
+        owner.index_group.device_global_indices = reader.index_group.device_global_indices = dgi
+        owner.cache_ops = backend.create_cache_ops(owner)
+        reader.cache_ops = backend.create_cache_ops(reader)
+        owner_ws = owner.cache_ops.workspace
+        reader_ws = reader.cache_ops.workspace
+        assert owner_ws is not reader_ws
+        assert not hasattr(dgi, "_ascend_cached_tokens")
+        if gather_owner:
+            assert owner_ws.fast_residency_resolver is None
+            assert reader_ws.fast_residency_resolver is None
+            return None
+        shared = owner_ws.fast_residency_resolver.cached_tokens
+        assert reader_ws.fast_residency_resolver.cached_tokens is shared
+        return shared
+
     reset_workspace_manager()
     try:
-        init_workspace_manager(device)
-        owner_rt = _make_runtime(shared_dgi)
-        reader_rt = _make_runtime(shared_dgi)
-        owner_layer = NS(hisparse_cache=NS(runtime=owner_rt), kv_sharing_target_layer_name=None)
-        reader_layer = NS(hisparse_cache=NS(runtime=reader_rt), kv_sharing_target_layer_name="layer.0")
-        layers = (
-            {"layer.32": reader_layer, "layer.0": owner_layer}
-            if reader_first
-            else {"layer.0": owner_layer, "layer.32": reader_layer}
-        )
-        prepare_hisparse_workspaces(layers)
-        owner_ws = owner_rt.index_group._ascend_profiled_resolver
-        reader_ws = reader_rt.index_group._ascend_profiled_resolver
-        assert owner_ws is not reader_ws
-        assert owner_ws.fast_residency_resolver is not None
-        assert reader_ws.fast_residency_resolver is not None
-        shared_ct = owner_ws.fast_residency_resolver.cached_tokens
-        assert reader_ws.fast_residency_resolver.cached_tokens is shared_ct
-        assert owner_rt.index_group._ascend_cached_tokens is shared_ct
-        assert reader_rt.index_group._ascend_cached_tokens is shared_ct
-        assert not hasattr(shared_dgi, "_ascend_cached_tokens")
+        if profile_order is not None:
+            init_workspace_manager(device)
+            prepare_hisparse_workspaces(layers)
+            if not gather_owner:
+                profiled = owner.index_group._ascend_profiled_resolver.fast_residency_resolver.cached_tokens
+                assert reader.index_group._ascend_profiled_resolver.fast_residency_resolver.cached_tokens is profiled
 
-        backend = AscendHiSparseBackend()
-        owner_ops = backend.create_cache_ops(owner_rt)
-        reader_ops = backend.create_cache_ops(reader_rt)
-        assert owner_ops.workspace.fast_residency_resolver.cached_tokens is shared_ct
-        assert reader_ops.workspace.fast_residency_resolver.cached_tokens is shared_ct
-        assert not hasattr(shared_dgi, "_ascend_cached_tokens")
-
-        # Asymmetric KV-sharing: if owner uses gather_plan (no fast resolver), reader must not diverge.
-        asym_dgi = torch.full((max_num_reqs, hot_size), -1, dtype=torch.int32, device=device)
-        asym_owner_rt = _make_runtime(asym_dgi)
-        asym_owner_rt.index_group._ascend_gather_plan = True
-        asym_reader_rt = _make_runtime(asym_dgi)
-        asym_layers = {
-            "layer.0": NS(hisparse_cache=NS(runtime=asym_owner_rt), kv_sharing_target_layer_name=None),
-            "layer.1": NS(hisparse_cache=NS(runtime=asym_reader_rt), kv_sharing_target_layer_name="layer.0"),
-        }
-        prepare_hisparse_workspaces(asym_layers)
-        assert asym_owner_rt.index_group._ascend_profiled_resolver.fast_residency_resolver is None
-        assert asym_reader_rt.index_group._ascend_profiled_resolver.fast_residency_resolver is None
-        assert asym_reader_rt.index_group._ascend_fast_residency is False
+        shared = bind(shared_dgi)
+        if not gather_owner:
+            if profile_order is not None:
+                assert shared is profiled
+            # A new binding without another profile must use the current owner's table.
+            assert bind(torch.full_like(shared_dgi, -1)) is not shared
     finally:
         reset_workspace_manager()
-
-    # Path 2: direct create_cache_ops bypassing prepare_hisparse_workspaces via weakref registry
-    backend = AscendHiSparseBackend()
-    direct_dgi = torch.full((max_num_reqs, hot_size), -1, dtype=torch.int32, device=device)
-    direct_dgi_id = id(direct_dgi)
-    owner_rt2 = _make_runtime(direct_dgi)
-    reader_rt2 = _make_runtime(direct_dgi)
-    owner_ops2 = backend.create_cache_ops(owner_rt2)
-    reader_ops2 = backend.create_cache_ops(reader_rt2)
-    ct2 = owner_ops2.workspace.fast_residency_resolver.cached_tokens
-    assert reader_ops2.workspace.fast_residency_resolver.cached_tokens is ct2
-    assert owner_rt2.index_group._ascend_cached_tokens is ct2
-    assert reader_rt2.index_group._ascend_cached_tokens is ct2
-    assert not hasattr(direct_dgi, "_ascend_cached_tokens")
-    assert direct_dgi_id in backend._dgi_cached_tokens
-
-    # Rebinding a group to a distinct dgi of the same shape must not alias the previous cached_tokens.
-    rebind_dgi = torch.full((max_num_reqs, hot_size), -1, dtype=torch.int32, device=device)
-    owner_rt2.index_group.device_global_indices = rebind_dgi
-    rebound_ops = backend.create_cache_ops(owner_rt2)
-    assert rebound_ops.workspace.fast_residency_resolver.cached_tokens is not ct2
-
-    del owner_rt2, reader_rt2, owner_ops2, reader_ops2, rebound_ops, direct_dgi, rebind_dgi
-    gc.collect()
-    assert direct_dgi_id not in backend._dgi_cached_tokens
 
 
 def test_fast_residency_can_resolve_and_supports_guards(monkeypatch):
