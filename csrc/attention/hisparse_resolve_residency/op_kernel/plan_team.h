@@ -35,8 +35,10 @@ static_assert(StaleMaskOff < kDescriptorWords);
 //                  classification, LRU snapshot, peer masks and victims
 // [AboveCutoff, ...)    score masks, packed prefixes, exchange and scan scratch
 constexpr int PartitionAlignment = 256;
+constexpr int MaxLogicalToken = 1 << 20;
 constexpr int CompactTokenLimit = 1 << 18;
 constexpr int MaxHotSlots = 16384;
+constexpr int MaxBitmapSpan = MaxHotSlots * 32;
 constexpr int MaxLargeHotSlots = 32768;
 constexpr int MaxWords = MaxHotSlots / 32;
 constexpr int MaxLargeWords = MaxLargeHotSlots / 32;
@@ -566,7 +568,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
     }
   }
   if (warp == 2) {
-    int lower = 1 << 20, upper = 0;
+    int lower = MaxLogicalToken, upper = 0;
     for (int i = 0; i < rows; ++i) {
       int n = scratch[ValidColumns + i];
       if (n > 0) {
@@ -575,18 +577,33 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
         upper = upper > end ? upper : end;
       }
     }
-    lower = lower < upper ? (lower & ~(PartitionAlignment - 1)) : 0;
-    const int teamAlignment = teamSize * PartitionAlignment;
-    int chunk = ((upper - lower + teamAlignment - 1) / teamAlignment) * PartitionAlignment;
-    int low0 = min_int(upper, lower + rank * chunk), high0 = min_int(upper, low0 + chunk);
-    adjust_mtp_partition(scratch, rows, int(params[TopK]), teamSize, rank, lower, upper, low0, high0);
+    bool rangeInvalid = (upper > MaxLogicalToken);
+    int low0 = 0, high0 = 0;
+    if (!rangeInvalid && lower < upper) {
+      lower &= ~(PartitionAlignment - 1);
+      const int teamAlignment = teamSize * PartitionAlignment;
+      const int chunk = ((upper - lower + teamAlignment - 1) / teamAlignment) * PartitionAlignment;
+      low0 = min_int(upper, lower + rank * chunk);
+      high0 = min_int(upper, low0 + chunk);
+      adjust_mtp_partition(scratch, rows, int(params[TopK]), teamSize, rank, lower, upper, low0, high0);
+      rangeInvalid = (chunk > MaxBitmapSpan) || (high0 - low0 > MaxBitmapSpan);
+    }
     if (!lane) {
       scratch[ScanTmp + 0] = low0;
       scratch[ScanTmp + 1] = high0;
+      scratch[ScanTmp + 3] = int(rangeInvalid);
     }
   }
   const int pages = (rows == 1 || rows > 4) ? MergeScratch : MergedPairs;
   asc_syncthreads();
+  if (scratch[ScanTmp + 3]) {
+    if (params[RefillPlan]) __trap();
+    if (!rank && params[Errors] && tid < rows * 8) {
+      ((GlobalRows)params[Errors])[first * 8 + tid] = tid == 0 ? -1 : 0;
+    }
+    if (!tid) params[StateIndex] = uint64_t(-2);
+    return;
+  }
   const int low = scratch[ScanTmp + 0], high = scratch[ScanTmp + 1], base = scratch[ScanTmp + 2];
   if (boundsRow < rows) {
     int col = lower_bound(scratch + boundsRow * kMaxTopK, (warp & 1) ? high : low, lane);
@@ -650,6 +667,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       const bool live = c >= begin && c < end && rowValidFlag;
       const int raw = live ? scratch[pos] : -1;
       const int token = raw < 0 ? -1 : raw & (kCutoffBit - 1);
+      const bool inShard = token >= 0 && unsigned(token - low) < unsigned(high - low);
       int physical = -1;
       bool current = false;
       bool needsHost = false;
@@ -676,8 +694,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
             const int blk = hstTbl[pg];
             if (blk >= 1) {
               const int host = geom.row_from_block(blk, remTok, 1);
-              needsHost = host >= 0 && unsigned(host) < unsigned(nHost);
-              if (hasOverlap && !needsHost) __trap();
+              needsHost = inShard && host >= 0 && unsigned(host) < unsigned(nHost);
+              if (hasOverlap && !needsHost && inShard) __trap();
             }
           }
         }
@@ -693,7 +711,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       hostReferences += int(needsHost);
       if (useSortedMerge && c >= begin && c < end) {
         const int dst = mergeDstBase + 2 * c;
-        scratch[dst] = raw >= 0 ? kDescendingKeyBase - token : 0;
+        scratch[dst] = inShard ? kDescendingKeyBase - token : kDescendingKeyBase - low;
         scratch[dst + 1] = needsHost ? pos : -1;
       }
     }
@@ -703,6 +721,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       const bool live = c >= begin && c < end && rowValidFlag;
       int raw = live ? scratch[pos] : -1;
       int token = raw < 0 ? -1 : raw & (kCutoffBit - 1);
+      const bool inShard = token >= 0 && unsigned(token - low) < unsigned(high - low);
       bool current = writes && token >= base && token >= 0;
       bool badResident = false;
       int physical = current ? -1
@@ -721,11 +740,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
           const int blk = srcCols <= 8192 ? (scratch + hostPages)[pg] : source[pg];
           if (blk >= 1) {
             host = geom.row_from_block(blk, geom.rem(token, pg), 1);
-            if (hasOverlap && (host < 0 || unsigned(host) >= unsigned(nHost))) __trap();
+            if (hasOverlap && inShard && (host < 0 || unsigned(host) >= unsigned(nHost))) __trap();
           }
         }
       }
-      bool needsHost = !current && physical < 0 && host >= 0 && unsigned(host) < unsigned(nHost);
+      bool needsHost = inShard && !current && physical < 0 && host >= 0 && unsigned(host) < unsigned(nHost);
       bool present = needsHost || unsigned(physical) < unsigned(nHot);
       unsigned strong = asc_ballot(present && raw < kCutoffBit), tie = asc_ballot(present && raw >= kCutoffBit);
       if (!lane) {
@@ -736,7 +755,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kThreads) inline void map_selected_rows(Para
       hostReferences += int(needsHost);
       if (useSortedMerge && c >= begin && c < end) {
         int dst = mergeDstBase + 2 * c;
-        scratch[dst] = raw >= 0 ? kDescendingKeyBase - token : 0;
+        scratch[dst] = inShard ? kDescendingKeyBase - token : kDescendingKeyBase - low;
         scratch[dst + 1] = needsHost ? pos : -1;
       }
     }
@@ -2132,6 +2151,7 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
   }
   fence<AscendC::HardEvent::S_V>(pipe);
   const bool valid = active && int(params[StateIndex]) >= 0;
+  bool requestOk = false;
   const int words = int(params[SummaryStride]);
   int rows = 0;
   int span = 0;
@@ -2192,57 +2212,60 @@ __aicore__ inline void run(AscendC::TPipe& pipe, Params params, AscendC::LocalTe
     }
     asc_vf_call<map_selected_rows<Mode>>(dim3(kThreads), params, scratch, request);
     fence<AscendC::HardEvent::V_S>(pipe);
-    if (rows > 1 && params[UseSortedMerge]) merge_sorted_rows(storage, scratch, rows);
-    const int cap = int(params[Capacity]);
-    span = int(params[TokenLimit]) - int(params[FirstToken]);
-    if constexpr (LargeHot) {
-      fence<AscendC::HardEvent::S_V>(pipe);
-      asc_vf_call<match_and_plan_32k<Mode>>(dim3(kThreads), params, scratch, request);
-      fence<AscendC::HardEvent::V_S>(pipe);
-      const int summaryOff = int(params[SummaryOutOff]);
-      fence<AscendC::HardEvent::V_MTE3>(pipe);
-      AscendC::DataCopy(exchange[rank * words], mem[summaryOff], words);
-      fence<AscendC::HardEvent::MTE3_S>(pipe);
-    } else {
-      const bool fastMte2Plan = params[UseSortedMerge] && prefetchLru && retainHost && cap <= 8192 &&
-                                span <= 131072 && int(params[CandidateCount]) <= 4096;
-      if (fastMte2Plan) {
-        params[TokenOwnerOff] = FastTokenOwnerOff;
+    requestOk = int(params[StateIndex]) >= 0;
+    if (requestOk) {
+      if (rows > 1 && params[UseSortedMerge]) merge_sorted_rows(storage, scratch, rows);
+      const int cap = int(params[Capacity]);
+      span = int(params[TokenLimit]) - int(params[FirstToken]);
+      if constexpr (LargeHot) {
         fence<AscendC::HardEvent::S_V>(pipe);
-        GlobalRows ctPtr = (GlobalRows)params[CachedTokens] + params[StateIndex] * cap;
-        GlobalRows hrPtr = (GlobalRows)params[HostRowTags] + params[StateIndex] * cap;
-        const bool overlapHr = int(params[CandidateCount]) <= 3584;
-        if (overlapHr) stage_pages(mem[UbHostRowsOff], hrPtr, cap);
-        asc_vf_call<index_sorted_fast>(dim3(kThreads), params, scratch);
-        fence<AscendC::HardEvent::V_MTE2>(pipe);
-        stage_pages(mem[UbCachedTokensOff], ctPtr, cap);
-        if (!overlapHr) stage_pages(mem[UbHostRowsOff], hrPtr, cap);
-        fence<AscendC::HardEvent::MTE2_V>(pipe);
-        asc_vf_call<plan_evictions_ub<Mode>>(dim3(kThreads), params, scratch, request);
-      } else {
-        params[TokenOwnerOff] = MergeScratch;
-        fence<AscendC::HardEvent::S_V>(pipe);
-        asc_vf_call<match_cached_tokens<Mode>>(dim3(kThreads), params, scratch, request);
-        if (!prefetchLru) {
-          fence<AscendC::HardEvent::V_MTE2>(pipe);
-          stage_i16(mem[Snapshot].ReinterpretCast<int16_t>(), lruPtr, cap);
-        }
-        fence<AscendC::HardEvent::MTE2_V>(pipe);
+        asc_vf_call<match_and_plan_32k<Mode>>(dim3(kThreads), params, scratch, request);
         fence<AscendC::HardEvent::V_S>(pipe);
-        if (span <= CompactTokenLimit && params[UniqueCount] <= MaxCachedTokens && rows > MaxRowsWithHostPages &&
-            params[SourceCols] <= MaxRetainedPages)
-          stage_pages(mem[CachedHostPages], (GlobalRows)params[HostTable] + request * params[SourceStride],
-                      params[SourceCols]);
-        asc_vf_call<plan_evictions<Mode>>(dim3(kThreads), params, scratch, request);
+        const int summaryOff = int(params[SummaryOutOff]);
+        fence<AscendC::HardEvent::V_MTE3>(pipe);
+        AscendC::DataCopy(exchange[rank * words], mem[summaryOff], words);
+        fence<AscendC::HardEvent::MTE3_S>(pipe);
+      } else {
+        const bool fastMte2Plan = params[UseSortedMerge] && prefetchLru && retainHost && cap <= 8192 &&
+                                  span <= 131072 && int(params[CandidateCount]) <= 4096;
+        if (fastMte2Plan) {
+          params[TokenOwnerOff] = FastTokenOwnerOff;
+          fence<AscendC::HardEvent::S_V>(pipe);
+          GlobalRows ctPtr = (GlobalRows)params[CachedTokens] + params[StateIndex] * cap;
+          GlobalRows hrPtr = (GlobalRows)params[HostRowTags] + params[StateIndex] * cap;
+          const bool overlapHr = int(params[CandidateCount]) <= 3584;
+          if (overlapHr) stage_pages(mem[UbHostRowsOff], hrPtr, cap);
+          asc_vf_call<index_sorted_fast>(dim3(kThreads), params, scratch);
+          fence<AscendC::HardEvent::V_MTE2>(pipe);
+          stage_pages(mem[UbCachedTokensOff], ctPtr, cap);
+          if (!overlapHr) stage_pages(mem[UbHostRowsOff], hrPtr, cap);
+          fence<AscendC::HardEvent::MTE2_V>(pipe);
+          asc_vf_call<plan_evictions_ub<Mode>>(dim3(kThreads), params, scratch, request);
+        } else {
+          params[TokenOwnerOff] = MergeScratch;
+          fence<AscendC::HardEvent::S_V>(pipe);
+          asc_vf_call<match_cached_tokens<Mode>>(dim3(kThreads), params, scratch, request);
+          if (!prefetchLru) {
+            fence<AscendC::HardEvent::V_MTE2>(pipe);
+            stage_i16(mem[Snapshot].ReinterpretCast<int16_t>(), lruPtr, cap);
+          }
+          fence<AscendC::HardEvent::MTE2_V>(pipe);
+          fence<AscendC::HardEvent::V_S>(pipe);
+          if (span <= CompactTokenLimit && params[UniqueCount] <= MaxCachedTokens && rows > MaxRowsWithHostPages &&
+              params[SourceCols] <= MaxRetainedPages)
+            stage_pages(mem[CachedHostPages], (GlobalRows)params[HostTable] + request * params[SourceStride],
+                        params[SourceCols]);
+          asc_vf_call<plan_evictions<Mode>>(dim3(kThreads), params, scratch, request);
+        }
+        fence<AscendC::HardEvent::V_MTE3>(pipe);
+        AscendC::DataCopy(exchange[rank * words], mem[Summary], words);
+        fence<AscendC::HardEvent::MTE3_S>(pipe);
       }
-      fence<AscendC::HardEvent::V_MTE3>(pipe);
-      AscendC::DataCopy(exchange[rank * words], mem[Summary], words);
-      fence<AscendC::HardEvent::MTE3_S>(pipe);
     }
   }
-  // Even padded requests must reach the same grid-wide rendezvous.
+  // Even padded or failed requests must reach the same grid-wide rendezvous.
   AscendC::SyncAll<true>();
-  if (valid) {
+  if (valid && requestOk) {
     if constexpr (LargeHot) {
       fence<AscendC::HardEvent::V_MTE2>(pipe);
       if (span <= CompactTokenLimit && params[UniqueCount] <= MaxCachedTokens && rows > MaxRowsWithHostPages &&

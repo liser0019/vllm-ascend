@@ -123,7 +123,12 @@ def _is_valid_counts(t, device, rows: int) -> bool:
 
 
 def supports_fast_residency(runtime, config, topk: int) -> bool:
-    """Match the limits of the unified Ascend 950 fused residency-planning path."""
+    """Match the limits of the unified Ascend 950 fused residency-planning path.
+
+    Assumes native A5 Lightning Indexer output (at most two ascending segments
+    with trailing -1 sentinels). Effective launch limits are also bounded by
+    the legacy fallback UB budget checked in ``validate_resolver_scratch``.
+    """
     from vllm.v1.attention.backend import max_decode_query_len
 
     from vllm_ascend.device.device_config import is_950

@@ -130,6 +130,8 @@ inline void resolve_residency(
     const int64_t miss_mask_bytes = kOverlap ? kRefillPlanMode :
         static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
     const bool arch22 = is_arch22_soc();
+    TORCH_CHECK(resolver_supports_unified_plan(),
+                "Rebuild the HiSparse OPP to match the unified HisparseResolveResidency ABI");
     TORCH_CHECK(num_requests >= 0 && num_requests <= INT32_MAX,
                 "HiSparse num_requests must be a non-negative int32");
     if constexpr (kOverlap) {
@@ -145,8 +147,6 @@ inline void resolve_residency(
     }
     if (num_requests > 0) {
         TORCH_CHECK(!arch22, "HiSparse fused multi-core planning requires Ascend 950");
-        TORCH_CHECK(resolver_supports_unified_plan(),
-                    "Rebuild the HiSparse OPP to enable unified A5 residency planning");
         const auto device = logical.device();
         auto check_matrix = [device](const at::Tensor& matrix) {
             TORCH_CHECK(matrix.device() == device && matrix.scalar_type() == at::kInt && matrix.dim() == 2 &&
